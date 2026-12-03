@@ -894,6 +894,11 @@ class PlatformSettings(_Frozen):
     default_escalate_at: float = 0.55
     question_budgets: QuestionBudgets = Field(default_factory=QuestionBudgets)
     """R6.1 / AC-C1.7: compiled questions allowed per guard point (50, and 200 on input)."""
+    run_state_declared: bool = False
+    """Whether this deployment keeps run state (M6-04). **The engine sets it** from its
+    ``run_limits.store``; writing it in a configuration has no effect there. Without it, a new
+    version with a limit that judges a run is refused. (A published one is still loaded, and
+    its money calls take ``run__state``.)"""
     token_budget: int = 16_000
     """AC-C1.8(a) / R6.7 content bound: the most estimated API tokens a guard point's input
     text may take, ``ceil(1.20 x (max content + render overhead)) + 30``. Questions do not

@@ -291,3 +291,40 @@ async def test_escalation_label_counts_cover_only_the_escalation_sets(golden):
     assert everything["output"] == {"block": 2, "allow": 2}  # 1 uploaded each + 1 escalated each
     assert await v.escalation_label_counts(ACME) == {"output": {"block": 1, "allow": 1}}
     assert await view(golden, OTHER).escalation_label_counts(OTHER) == {}
+
+
+async def test_a_sets_profile_is_kept_counted_apart_and_never_changed(golden, app_pool, pg_pool):
+    """M8-06: a set may be an agent profile's evidence."""
+    from dataclasses import replace
+
+    v = view(golden)
+    tenants, rows, event = make_set(ACME, 4, set_no=1)
+    await v.create(ACME, tenants, rows, event)
+    own_rows = (GoldenExample("m1", "output", "allow", "the profile's"),)
+    own = replace(
+        tenants, set_id="gs_" + "2" * 16, profile="support", set_hash=examples_hash(own_rows)
+    )
+    escalated = replace(own, set_id="gs_" + "3" * 16, name="escalation-esc_9")
+    for info, content in ((own, own_rows), (escalated, own_rows)):
+        ev = replace(event, set_id=info.set_id, set_hash=info.set_hash, examples=1)
+        await v.create(ACME, info, content, ev)
+    assert [(i.set_id, i.profile) for i in await v.list(ACME)] == [
+        (tenants.set_id, None),
+        (own.set_id, "support"),
+        (escalated.set_id, "support"),
+    ]
+    assert (await v.get(ACME, own.set_id)).profile == "support"
+    assert await v.label_counts(ACME) == {"output": {"allow": 1, "block": 1}, "input": {"block": 2}}
+    assert await v.label_counts(ACME, "support") == {"output": {"allow": 1}}
+    assert await v.label_counts(ACME, "sales") == {}
+    assert await v.escalation_label_counts(ACME) == {}
+    assert await v.escalation_label_counts(ACME, "support") == {"output": {"allow": 1}}
+    changed = "UPDATE tenant_golden_sets SET profile = 'sales' WHERE set_id = $1"
+    with pytest.raises(DENIED):
+        await scoped_sql(app_pool, ACME, changed, own.set_id)
+    with pytest.raises(asyncpg.exceptions.RestrictViolationError):
+        await pg_pool.execute(changed, own.set_id)
+    with pytest.raises(asyncpg.CheckViolationError):
+        bad = replace(own, set_id="gs_" + "4" * 16, profile="No Such Name")
+        ev = replace(event, set_id=bad.set_id, set_hash=bad.set_hash, examples=1)
+        await v.create(ACME, bad, own_rows, ev)

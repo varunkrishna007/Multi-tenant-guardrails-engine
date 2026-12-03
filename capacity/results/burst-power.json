@@ -1,0 +1,80 @@
+{
+ "trials": 500,
+ "seed": 86000,
+ "spike_calls": {
+  "burst-5s": 19,
+  "burst-10s": 41
+ },
+ "runs": [
+  {
+   "rounds": 14,
+   "shift_ms": 0,
+   "passed": 1.0,
+   "not_flat": 0.0,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 14,
+   "shift_ms": 150,
+   "passed": 0.818,
+   "not_flat": 0.182,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 14,
+   "shift_ms": 200,
+   "passed": 0.026,
+   "not_flat": 0.974,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 14,
+   "shift_ms": 250,
+   "passed": 0.0,
+   "not_flat": 1.0,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 14,
+   "shift_ms": 300,
+   "passed": 0.0,
+   "not_flat": 1.0,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 18,
+   "shift_ms": 0,
+   "passed": 1.0,
+   "not_flat": 0.0,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 18,
+   "shift_ms": 150,
+   "passed": 0.898,
+   "not_flat": 0.102,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 18,
+   "shift_ms": 200,
+   "passed": 0.036,
+   "not_flat": 0.964,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 18,
+   "shift_ms": 250,
+   "passed": 0.0,
+   "not_flat": 1.0,
+   "inconclusive_control": 0.0
+  },
+  {
+   "rounds": 18,
+   "shift_ms": 300,
+   "passed": 0.0,
+   "not_flat": 1.0,
+   "inconclusive_control": 0.0
+  }
+ ]
+}

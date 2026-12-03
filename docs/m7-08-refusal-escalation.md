@@ -36,7 +36,8 @@ A provider safety refusal on a **deciding** call becomes decision `escalate`, re
 instead of `block`, when **all** of these hold:
 
 1. The guard point's evaluated rule set contains at least one **enforce**-mode rule whose
-   `max_action` is `escalate`. Shadow rules never act, so they don't count. A `skip_model` tool
+   `max_action` is `escalate`. Shadow rules never act, so they don't count. **Nor does an [agent
+   profile's rule](m8-06-agent-profiles.md#what-a-check-asks).** A `skip_model` tool
    evaluates the floor only, so it stays a block. It is per guard point, not per rule: a refusal
    says nothing about which rule the content would have matched.
 2. The engine can route an escalation (an escalation router is attached). Otherwise nobody would

@@ -3,15 +3,20 @@
 
 The gateway opens its provider-health breaker by itself when the provider stops answering and
 closes it when a probe is answered. A platform operator can also **hold the provider degraded**
-(every check on every gateway of this process then fails at once as ``provider_degraded``, with
-no probe) and **lift** the hold, which also clears any breaker the gateway had opened. It is for
-an outage the operator knows of before the gateway has seen it, or one it keeps probing into.
+(every check then fails at once as ``provider_degraded``, with no probe) and **lift** the hold,
+which also clears any breaker the gateway had opened. It is for an outage the operator knows of
+before the gateway has seen it, or one it keeps probing into.
+
+**How far it reaches.** With a shared store (M7-10 step 5) every copy that shares it follows,
+when it next has a check: the answer says ``"reaches": "every_copy"``. **Without one, or if the
+store couldn't be written, the hold reaches only the checks made in the process that serves this
+route** (``"this_process"``). A guard service that runs apart from the Admin API then doesn't see
+it at all. Set it again once the store is back.
 
 **Platform operators only** (the route needs the platform role; a tenant credential is refused
 by the authorizer before this service runs). Each change is a class A event
 (``provider_degraded_hold`` or ``provider_degraded_lift``: who, when, why) recorded **before**
-the gateways change: if it can't be recorded the change doesn't happen (HTTP 503). The breaker
-is per process, so the hold is too: with several replicas the operator sets it on each.
+the gateways change: if it can't be recorded the change doesn't happen (HTTP 503).
 """
 
 from __future__ import annotations
@@ -79,5 +84,11 @@ class ProviderHealthService:
             await self._platform.record(event)  # first: no record, no change
         except Exception as exc:
             raise ProviderHoldUnavailableError("the change could not be recorded") from exc
-        changed = [gateway.force_degraded(degraded) for gateway in self._gateways().values()]
-        return {"degraded": degraded, "changed": any(changed)}
+        gateways = list(self._gateways().values())
+        changed = [gateway.force_degraded(degraded) for gateway in gateways]
+        shared = bool(gateways) and all(gateway.hold_shared is True for gateway in gateways)
+        return {
+            "degraded": degraded,
+            "changed": any(changed),
+            "reaches": "every_copy" if shared else "this_process",
+        }

@@ -37,11 +37,33 @@ def items():
     return InMemoryEscalationStore()
 
 
+class RunReports:
+    """Where decisions are told to their runs. ``down``: it can't be told."""
+
+    def __init__(self) -> None:
+        self.down = False
+        self.told: list[tuple[str, str, bool]] = []
+
+    async def __call__(self, tenant_id, item_id, *, approved):
+        if self.down:
+            raise ConnectionError("redis://:hunter2@store.internal refused")
+        self.told.append((tenant_id, item_id, approved))
+
+
 @pytest.fixture
-def client_app(key, items):
+def reports():
+    return RunReports()
+
+
+@pytest.fixture
+def client_app(key, items, reports):
     admin = Admin()
     service = EscalationService(
-        items, admin.golden, clock=lambda: datetime(2026, 11, 20, tzinfo=UTC), require_issuer=True
+        items,
+        admin.golden,
+        clock=lambda: datetime(2026, 11, 20, tzinfo=UTC),
+        require_issuer=True,
+        run_report=reports,
     )
     auth = PyJwtAuthenticator(
         OidcConfig(frozenset({ISS}), AUD), StaticJwksSource({"keys": [jwk(key)]})
@@ -84,7 +106,7 @@ def auth(key, *roles, tenant=ALPHA, sub="rita", operator=False):
     return {"Authorization": f"Bearer {token}"}
 
 
-async def seed(items, n=1, tenant=ALPHA, **kw) -> list[EscalationItem]:
+async def seed(items, n=1, tenant=ALPHA, guard_point="output", **kw) -> list[EscalationItem]:
     store = items.scoped(issue_scope(tenant))
     out = []
     for i in range(n):
@@ -93,7 +115,7 @@ async def seed(items, n=1, tenant=ALPHA, **kw) -> list[EscalationItem]:
             id=item_id_for(tenant, request_id, "output"),
             tenant_id=tenant,
             request_id=request_id,
-            guard_point="output",
+            guard_point=guard_point,
             created_at=datetime(2026, 11, 20, tzinfo=UTC),
             target="queue",
             reason="policy",
@@ -273,3 +295,40 @@ async def test_golden_sets_can_be_filtered_to_the_escalation_labels(client, key,
     assert HELD not in shown.text  # metadata only
     bad = await client.get(url + "?include=everything", headers=h)
     assert (bad.status_code, bad.json()["error"]["code"]) == (400, "invalid_query")
+
+
+# --------------------------------------------------------------------------- the run's report
+
+
+async def test_a_decision_its_run_could_not_be_told_says_so_and_sent_again_is_503(
+    client, key, items, reports
+):
+    (item,) = await seed(items, guard_point="tool_call")
+    url = f"{BASE.format(ALPHA)}/{item.id}/resolve"
+    rita = auth(key, "guardrail_reviewer")
+    body = {"decision": "block", "reason": "not this one"}
+    reports.down = True
+    first = await client.post(url, headers=rita, json=body)
+    assert (first.status_code, first.json()["run_report"]) == (200, "failed")
+    assert first.json()["item"]["decision"] == "block"  # decided all the same
+    again = await client.post(url, headers=rita, json=body)
+    assert (again.status_code, again.json()["error"]["code"]) == (503, "run_report_failed")
+    assert "hunter2" not in first.text + again.text
+    other = await client.post(url, headers=auth(key, "guardrail_reviewer", sub="omar"), json=body)
+    assert (other.status_code, other.json()["error"]["code"]) == (409, "already_resolved")
+    assert reports.told == []
+    reports.down = False
+    told = await client.post(url, headers=rita, json=body)
+    assert (told.status_code, told.json()["error"]["code"]) == (409, "already_resolved")
+    assert reports.told == [(ALPHA, item.id, False)]
+
+
+async def test_a_decision_its_run_was_told_says_nothing_of_it(client, key, items, reports):
+    (item,) = await seed(items, guard_point="tool_call")
+    answer = await client.post(
+        f"{BASE.format(ALPHA)}/{item.id}/resolve",
+        headers=auth(key, "guardrail_reviewer"),
+        json={"decision": "allow", "reason": "fine"},
+    )
+    assert answer.status_code == 200 and "run_report" not in answer.json()
+    assert reports.told == [(ALPHA, item.id, True)]

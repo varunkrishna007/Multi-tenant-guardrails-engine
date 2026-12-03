@@ -6,6 +6,7 @@ Needs GUARDRAIL_TEST_PG_DSN; skipped without it."""
 import os
 import sys
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -700,3 +701,68 @@ async def test_a_keyed_batch_is_one_tenants_and_carries_a_key_each(env):
         await env.store.append_keyed([make_record(None)], ["a"])
     with pytest.raises(ValueError):
         await env.store.append_keyed([make_record(ACME)], [])
+
+
+async def test_a_records_agent_is_a_column_that_filters_and_is_checked(env):
+    """M8-04, migration 058."""
+    mine, other = "ag_claims0001", "ag_billing002"
+    plain = make_record(ACME, NOW - timedelta(minutes=3))
+    named = [
+        make_record(ACME, NOW - timedelta(minutes=i)).model_copy(update={"agent_id": agent})
+        for i, agent in ((1, mine), (2, other))
+    ]
+    await env.store.append_many([plain, *named, make_record(None, NOW)])
+    flt = DecisionFilter(WIDE.start, WIDE.end, agent=mine)
+    [found] = await env.store.page(issue_scope(ACME), flt, 50, None)
+    assert found.record["agent_id"] == mine
+    everyone = await env.store.page(issue_scope(ACME), WIDE, 50, None)
+    assert [d.record["agent_id"] for d in everyone] == [mine, other, None]
+    assert await env.store.page(issue_scope(OTHER), flt, 50, None) == []
+    for tenant, agent in ((ACME, "claims"), (ACME, "ag_X"), (None, mine)):
+        with pytest.raises(asyncpg.CheckViolationError):
+            async with env.app.acquire() as conn, conn.transaction():
+                if tenant is not None:  # as the engine writes it, so the check is what refuses
+                    await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant)
+                await conn.execute(
+                    "INSERT INTO decision_records (tenant_id, request_id, guard_point, ts, "
+                    "retain_until, record, agent_id) VALUES ($1, 'r', 'output', $2, $2, '{}', $3)",
+                    tenant, NOW, agent,
+                )  # fmt: skip
+
+
+# --------------------------------------------------------------------------- M8-06
+
+
+def _judged(tenant_id, ts=NOW, *, agent="ag_claims0001", profile=None):
+    return make_record(tenant_id, ts).model_copy(
+        update={"agent_id": agent, "agent_profile": profile}
+    )
+
+
+async def test_a_records_agent_profile_is_kept_and_filtered_by(env):
+    await env.store.append_many(
+        [_judged(ACME, profile="narrow"), _judged(ACME, profile="wide"), _judged(ACME)]
+    )
+    flt = replace(WIDE, agent_profile="narrow")
+    [found] = await env.store.page(issue_scope(ACME), flt, 50, None)
+    assert found.record["agent_profile"] == "narrow"
+    assert len(await env.store.page(issue_scope(ACME), WIDE, 50, None)) == 3
+    assert await env.store.page(issue_scope(OTHER), flt, 50, None) == []
+
+
+@pytest.mark.parametrize(("agent", "profile"), [(None, "narrow"), ("ag_claims0001", "Not A Name")])
+async def test_the_database_refuses_a_profile_with_no_agent_or_no_name(env, agent, profile):
+    with pytest.raises(asyncpg.exceptions.CheckViolationError):
+        await env.store.append_many([_judged(ACME, agent=agent, profile=profile)])
+
+
+async def test_checks_that_named_no_agent_are_counted_under_row_level_security(env):
+    await env.store.append_many(
+        [_judged(ACME, NOW - timedelta(hours=h), agent=None) for h in range(4)]
+        + [_judged(ACME), _judged(OTHER, agent=None), _judged(None, agent=None)]
+    )
+    scope = issue_scope(ACME)
+    assert await env.store.count_without_agent(scope, NOW - timedelta(days=1), 100) == 4
+    assert await env.store.count_without_agent(scope, NOW - timedelta(hours=2), 100) == 3
+    assert await env.store.count_without_agent(scope, NOW - timedelta(days=1), 2) == 2
+    assert await env.store.count_without_agent(scope, NOW + timedelta(seconds=1), 100) == 0

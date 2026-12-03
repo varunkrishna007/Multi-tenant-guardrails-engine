@@ -50,9 +50,16 @@ For each check it applies, in order:
    the queue moves, the gateway predicts the wait (the in-flight calls' remaining expected
    time plus the queued calls ahead x the call's expected latency, over the usable slots;
    see :class:`InFlightLimit`) and fails fast, with no provider call, if the wait plus the
-   expected latency doesn't fit in the remaining budget, or the wait is longer than the
-   remaining queue allowance. A waiter is removed as soon as its remaining budget can no
+   expected latency doesn't fit in the remaining budget. The prediction is **not** held
+   against the queue allowance: it is a rough upper figure (it charges the average of the
+   calls in flight, where the first of them to end frees a slot), so a check queues and is
+   refused only when its allowance has really run out. A capacity shortfall costs latency
+   before it costs a block (R6.3). A waiter is removed as soon as its remaining budget can no
    longer cover the expected call or its queue allowance runs out, whichever is first.
+   **A part-sent check** (M3-09): once one chunk of a chunked check has been sent, the
+   check's other chunk calls are no longer held to the queue allowance. They wait as long
+   as the budget still covers the expected call, since refusing one would waste the calls
+   already paid for. The budget, a full queue and an open breaker still end their wait.
    Failures are ``Failed(unavailable)`` with reason ``admission_wait`` or
    ``admission_queue_full``, and are never retried. A slot is held until the provider
    call actually ends: an orphan keeps its slot. Orphans are counted out of the usable
@@ -101,9 +108,12 @@ For each check it applies, in order:
    next probe. The first probe is allowed 5 s after it opens;
    each probe that fails doubles the wait, up to 60 s (the auth breaker's schedule). One check
    is the probe (never retried, never cut early); a probe the provider answers closes the
-   breaker. The breaker is **per process**, like the auth breaker: n replicas each learn the
-   outage alone. A platform operator can also hold the provider degraded for the whole gateway
-   (:meth:`DecisionGateway.force_degraded`) until the operator lifts it. The default for a
+   breaker. Each copy **detects** an outage from its own calls. Without a shared store the
+   breaker is per process, like the auth breaker; with one (M7-10 step 5,
+   :meth:`DecisionGateway.use_shared_state`) the open breaker and the probe's turn are shared. A
+   platform operator can also
+   hold the provider degraded (:meth:`DecisionGateway.force_degraded`) until the operator lifts
+   it: for this gateway, and through a shared store for every copy. The default for a
    degraded check is the one a failed call always had: every rule by its fail mode, which at the
    floor is a block (B1). No guard point falls back to allow.
 
@@ -182,6 +192,14 @@ from guardrail_engine.decision.port import (
     bounded_error_label,
 )
 from guardrail_engine.decision.types import Question
+from guardrail_engine.gateway.shared_health import (
+    PROBE_CLAIMED,
+    PROBE_NOT_DUE,
+    PROBE_NOT_OPEN,
+    SharedBreaker,
+    SharedHealth,
+    SharedHold,
+)
 from guardrail_engine.gateway.sinks import (
     ALERT_AUTH_FAILURE,
     ALERT_CANCEL_IGNORED,
@@ -192,6 +210,8 @@ from guardrail_engine.gateway.sinks import (
     ALERT_ORPHAN_CAP,
     ALERT_PROVIDER_DEGRADED,
     ALERT_PROVIDER_RECOVERED,
+    ALERT_SHARED_STORE_BACK,
+    ALERT_SHARED_STORE_DOWN,
     ALERT_TENANT_DAILY_QUOTA,
     ALERT_TENANT_QUOTA,
     ALERT_TOKEN_RATE_FAIL_FAST,
@@ -242,14 +262,21 @@ from guardrail_engine.gateway.token_rate import (
     REASON_TOKEN_RATE,
     TEST_PRIORITY,
     CapRefusal,
+    CounterLimit,
     Crossing,
     InProcessTokenRateStore,
+    LimitOver,
+    RatePost,
+    RatePosted,
+    RateTake,
+    RateTaken,
     Reservation,
     TokenRateConfig,
     TokenRateLimiter,
     TokenRateStore,
 )
 from guardrail_engine.policy.api_tokens import estimate_api_tokens
+from guardrail_engine.shared.link import SharedStoreUnavailable
 from guardrail_engine.tokens import estimate_question_tokens, estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -283,16 +310,18 @@ DEFAULT_BUDGET_MARGIN_FRACTION = 0.6
 the largest calls the slowest observed call reached about 1.5x p50 (1,204 vs 811 ms at
 16K x 200), which a flat 400 ms doesn't cover."""
 DEFAULT_QUEUE_WAITS_S: tuple[tuple[str, float], ...] = (
-    ("input", 0.300),
-    ("plan", 0.100),
-    ("tool_call", 0.100),
+    ("input", 0.400),
+    ("plan", 0.400),
+    ("tool_call", 0.400),
     ("tool_result", 0.400),
-    ("output", 0.100),
+    ("output", 0.400),
 )
-"""R6.3: how long a check may wait in admission control, per guard point: 100 ms on the
-critical path (``plan``, ``tool_call``, ``output``), 300 ms on ``input`` (hidden behind the
-planner), 400 ms per ``tool_result`` chunk (the tool call has already taken its time). It is
-inside the budget. A guard point not listed gets the smallest listed allowance."""
+"""R6.3: how long a check may wait in admission control, per guard point: 400 ms on every one
+(per chunk on ``tool_result``). Until 26 November 2026 it was 300 ms on ``input`` and 100 ms
+on ``plan``, ``tool_call`` and ``output``; the live load test
+(``docs/m3-09-admission.md``) showed those blocking checks that would have had a slot a
+moment later. It is inside the budget. A guard point not listed gets the smallest listed
+allowance."""
 DEFAULT_BUDGET_CAP_S = 3.000
 """R6.3 after U7 ("give a relaxed latency"): the **total budget** of a check on ``plan``,
 ``tool_call``, ``tool_result`` (per chunk) and ``output``. It was 1,500 ms. The 3,000 ms
@@ -458,8 +487,8 @@ class GatewayConfig:
     sooner). After a ``timeout`` or ``unavailable`` one retry is made if at least the expected
     p50 is left; it gets all of the remaining budget. With the defaults
     (:meth:`budget_parts`): a floor-sized ``output`` check (4K input, 12 questions) expects
-    675 ms, gets a 1,080 ms attempt deadline, 100 ms of queue allowance, a 3,000 ms budget
-    and a 1,820 ms retry window.
+    675 ms, gets a 1,080 ms attempt deadline, 400 ms of queue allowance, a 3,000 ms budget
+    and a 1,520 ms retry window.
 
     **Band base** is the ``latency_bands`` base for the input size. The input size is the
     shared estimator's ``estimate_tokens`` of the ``input`` text given to ``decide``
@@ -469,7 +498,8 @@ class GatewayConfig:
 
     **Queue allowance** (R6.3, M1-15): a check waits for admission at most its allowance,
     summed over its attempts, and never past the point where its remaining budget can't
-    cover the expected call. The predicted-wait check uses the same two figures.
+    cover the expected call. The predicted-wait check uses the budget only. A chunk whose
+    check is already part-sent is bounded by the budget only (M3-09).
 
     ``expected_latency_s``, when set, replaces the expected p50 everywhere (retry threshold,
     admission, attempt deadline). It is for tests and experiments.
@@ -900,6 +930,8 @@ class _Timing:
     group: CheckGroup | None = None
     group_index: int = 0
     """M3-09: the chunk group this call belongs to, and its place in it."""
+    posts: list[asyncio.Future[Any]] = field(default_factory=list)
+    """Writes to an awaitable rate store that the check waits for before it returns."""
 
 
 @dataclass(eq=False)
@@ -969,6 +1001,13 @@ class _KeyState:
     """Paged: orphans hold every slot. Cleared, with an info log, when a slot frees."""
     fair: FairClock = field(default_factory=FairClock)
     """M3-07: virtual time of the queue's priority classes."""
+    starting: bool = False
+    """A call on the key is waiting for a rate store reached over a network to give it its
+    tokens (M7-10 step 5). One start at a time: until it ends no other call on the key
+    starts, so nothing can take the slot or go ahead of it."""
+    moves: int = 0
+    """How many times the queue has moved. A waiter that wasn't asleep for a move sees from
+    this that it missed one."""
 
 
 @dataclass
@@ -988,6 +1027,8 @@ class _Degraded:
     """The wait that led to ``next_probe_at``; the next one is twice this, capped."""
     cause: str
     """``consecutive_failures`` or ``failure_rate``."""
+    shared: bool = False
+    """The shared store holds it too, so the store closing it closes it here."""
 
 
 @dataclass
@@ -1000,6 +1041,20 @@ class _Health:
     run_tenants: set[str] = field(default_factory=set)
     """The tenants of the failures in the current run, kept to two: all that is asked is
     whether the run came from more than one."""
+
+
+HEALTH_READ_INTERVAL_S = 0.5
+"""How often at most a copy reads the shared provider health: how long another copy's open
+breaker, or an operator's hold set elsewhere, can take to reach it once it has a check."""
+CLOSED_ELSEWHERE = "another_copy"
+
+
+def _group_not_charged() -> QuotaRefusal:
+    return QuotaRefusal(
+        CAUSE_TENANT_TOKENS,
+        FALLBACK_RETRY_AFTER_MS / 1000,
+        "token_rate: the tenant's share could not be charged; model not called",
+    )
 
 
 USAGE_CHECK = USAGE_PRODUCTION
@@ -1128,23 +1183,21 @@ class DecisionGateway:
         self._admission: AdmissionRule = admission or InFlightLimit(
             self._config.max_in_flight_per_key
         )
+        self._rate_store: TokenRateStore = rate_store or InProcessTokenRateStore()
+        self._store_tasks: set[asyncio.Future[Any]] = set()
+        """Calls of an awaitable rate store that nothing may be waiting for any more."""
+        self._view: asyncio.Future[tuple[CapRefusal | None, float]] | None = None
+        """The queued calls' read of the rate store in progress."""
         self._rate: TokenRateLimiter | None = None
         if self._config.token_rate is not None:
-            self._rate = TokenRateLimiter(
-                self._config.token_rate, rate_store or InProcessTokenRateStore(), wall_clock
-            )
+            self._rate = TokenRateLimiter(self._config.token_rate, self._rate_store, wall_clock)
         self._quota: QuotaLimiter | None = None
         if self._config.quotas is not None:
             # Same store as the project's bucket (which the engine may swap for a shared
             # one), so gateways sharing it share the shares too.
-            own_store = (
-                self._rate.store
-                if self._rate is not None
-                else rate_store or InProcessTokenRateStore()
-            )
             self._quota = QuotaLimiter(
                 self._config.quotas,
-                lambda: self._rate.store if self._rate is not None else own_store,
+                lambda: self._rate.store if self._rate is not None else self._rate_store,
                 project_id=self._project_id() or "default",
                 project=self._config.token_rate,
                 wall_clock=(self._rate.wall if self._rate is not None else wall_clock or _utc_now),
@@ -1167,6 +1220,14 @@ class DecisionGateway:
         self._degraded: dict[str, _Degraded] = {}
         self._health: dict[str, _Health] = {}
         self._forced_degraded = False
+        # M7-10 step 5: what copies share about the provider's health (see use_shared_state).
+        self._shared_health: SharedHealth | None = None
+        self._health_read: tuple[str, float] | None = None
+        self._hold_seen: str | None = None
+        self._hold_adopt = False
+        """An operator's change here didn't reach the store and none had been read from it: the
+        next one read is older than that change, so it is noted and not applied."""
+        self._hold_shared: bool | None = None
         self._throttles: dict[tuple[str, ...], _Throttle] = {}
         # Strong references: the event loop only holds weak ones, so a task nobody
         # references can be garbage-collected while it is still running.
@@ -1275,6 +1336,10 @@ class DecisionGateway:
         for orphan in orphans:
             orphan.cancel()  # first, so they wind down while the events are flushed
 
+        if writing := [task for task in self._store_tasks if not task.done()]:
+            # Each is bounded by the rate store's own timeout.
+            await asyncio.wait(writing, timeout=max(0.0, deadline - loop.time()))
+
         idle = self._idle_future()
         if idle is not None:
             await asyncio.wait({idle}, timeout=max(0.0, deadline - loop.time()))
@@ -1340,6 +1405,47 @@ class DecisionGateway:
         state = self._keys.get(self._key_id() if key_id is None else key_id)
         return 0 if state is None else len(state.waiters)
 
+    def use_shared_state(
+        self, rate_store: TokenRateStore | None = None, health: SharedHealth | None = None
+    ) -> None:
+        """Share this gateway's limits and its provider health with the other copies (M7-10
+        step 5). Call it before the first check. ``rate_store`` holds the project's bucket and
+        counters and the tenants' shares; ``health`` the provider-health breaker and the
+        operator's hold."""
+        if rate_store is not None:
+            self._rate_store = rate_store
+            if self._rate is not None:
+                self._rate.store = rate_store
+        if health is not None:
+            self._shared_health = health
+
+    def shared_store_changed(self, down: bool, detail: str) -> None:
+        """Raise the alert for the shared store going down, or answering again."""
+        self._emit(
+            Alert(
+                severity=AlertSeverity.PAGE if down else AlertSeverity.WARNING,
+                kind=ALERT_SHARED_STORE_DOWN if down else ALERT_SHARED_STORE_BACK,
+                message=(
+                    "this copy can't use the shared store: its project limits are its own "
+                    "counts, it allows its part of each tenant share, refuses no repeat and "
+                    "sends no refusal to a person"
+                    if down
+                    else "the shared store answers this copy again"
+                ),
+                key_id=self._safe_key_id(),
+                tenant_id="",
+                guard_point="",
+                reason=detail or None,
+            )
+        )
+
+    @property
+    def hold_shared(self) -> bool | None:
+        """Whether the last :meth:`force_degraded` reached the other copies: False if the
+        shared store couldn't be written, None if this gateway shares nothing (the change is
+        then this process's only) or no change has been made."""
+        return self._hold_shared
+
     def breaker_open(self, key_id: str | None = None) -> bool:
         """Whether the auth breaker is open for ``key_id`` (default: the current key)."""
         return (self._key_id() if key_id is None else key_id) in self._open
@@ -1360,6 +1466,7 @@ class DecisionGateway:
         """What an operator sees: whether the breaker is open for the current key, how it
         opened, and when the next probe is allowed (seconds from now, None while forced)."""
         key = self._key_id()
+        self._sync_health(key, now_please=True)
         state = self._degraded.get(key)
         now = self._clock()
         return {
@@ -1376,8 +1483,16 @@ class DecisionGateway:
     def force_degraded(self, degraded: bool) -> bool:
         """An operator holds the provider degraded (``True``) or lifts it (``False``), for the
         whole gateway (M7-11). Held, every check fails at once as ``provider_degraded`` with no
-        probe; lifted, the provider-health breakers of every key are cleared too. Returns
-        whether anything changed. The caller records the step (class A)."""
+        probe; lifted, the provider-health breakers of every key are cleared too. With a shared
+        store the other copies follow when they next read it (:attr:`hold_shared` says whether
+        it was written). Returns whether anything changed here. The caller records the step
+        (class A)."""
+        changed = self._set_hold(degraded)
+        self._hold_shared = self._share_hold(degraded)
+        return changed
+
+    def _set_hold(self, degraded: bool) -> bool:
+        """This copy's part of :meth:`force_degraded`."""
         if degraded:
             changed = not self._forced_degraded
             self._forced_degraded = True
@@ -1474,6 +1589,11 @@ class DecisionGateway:
             outcome = _Outcome(
                 Failed(kind=FailureKind.OTHER, message=f"gateway error: {type(exc).__name__}")
             )
+        if timing.posts:
+            # With a store reached over a network: the next check finds this one's writes
+            # made. Each write is bounded by the store's own timeout, and a caller who is
+            # cancelled here leaves them to end.
+            await asyncio.wait(timing.posts)
         check_timing = CheckTiming(
             queue_wait_ms=timing.queue_wait_s * 1000,
             provider_latency_ms=timing.provider_s * 1000,
@@ -1589,6 +1709,7 @@ class DecisionGateway:
                 capacity_limited=True,
             )
 
+        self._sync_health(check.key_id)
         breaker = self._open.get(check.key_id)
         if len(self._open) > (breaker is not None):
             # Breakers of keys that have been replaced: nothing is sent on those any more.
@@ -1631,9 +1752,22 @@ class DecisionGateway:
                     )
                 # Claim the probe slot before awaiting, so concurrent checks keep failing fast.
                 previous_degraded_delay = degraded.delay
-                degraded.delay = min(degraded.delay * 2, self._config.probe_max_delay_s)
-                degraded.next_probe_at = start + degraded.delay
-                check.probe = check.degraded_probe = True
+                doubled = min(degraded.delay * 2, self._config.probe_max_delay_s)
+                turn = self._claim_shared_probe(check.key_id, degraded, doubled)
+                if turn == PROBE_NOT_DUE:  # another copy has this probe
+                    self._sync_health(check.key_id, now_please=True)
+                    return _Outcome(
+                        _degraded_failure(check.key_id),
+                        retry_after_s=self._degraded_wait(check.key_id),
+                        degraded=True,
+                    )
+                if turn == PROBE_NOT_OPEN:  # another copy's probe was answered
+                    self._close_degraded(check.key_id, CLOSED_ELSEWHERE)
+                    degraded = None
+                else:
+                    degraded.delay = doubled
+                    degraded.next_probe_at = start + degraded.delay
+                    check.probe = check.degraded_probe = True
 
         # The first call is cut at its attempt deadline (R6.3 after U7), or at the end of the
         # budget if that comes first. A breaker probe is never retried, so it isn't cut early.
@@ -1649,8 +1783,7 @@ class DecisionGateway:
             ):
                 # The caller cancelled the probe: the provider told us nothing, so the wait it
                 # doubled is given back, as when admission refuses the probe.
-                degraded.delay = previous_degraded_delay
-                degraded.next_probe_at = self._clock() + self._config.probe_initial_delay_s
+                self._give_back_probe(check.key_id, degraded, previous_degraded_delay)
             raise
         if (
             refused
@@ -1673,8 +1806,7 @@ class DecisionGateway:
         ):
             # Admission refused the provider probe: nothing was sent, so the provider
             # learned nothing; allow another probe after the initial delay.
-            degraded.delay = previous_degraded_delay
-            degraded.next_probe_at = self._clock() + self._config.probe_initial_delay_s
+            self._give_back_probe(check.key_id, degraded, previous_degraded_delay)
         retryable = isinstance(result, Failed) and result.kind in RETRYABLE
         if retryable and not refused and not check.probe:
             # Never after an admission refusal: admission failures are not retried.
@@ -1791,9 +1923,9 @@ class DecisionGateway:
             raise
         call.add_done_callback(lambda _call: self._call_ended(slot))
         check.timing.calls += 1
-        if self._rate is not None:
-            self._crossed(check, self._rate.count_sent())  # a request counts once it is sent
-        self._quota_sent(check)
+        if check.group is not None:
+            check.group.sent.add(check.group_index)
+        self._count_sent(check)  # a request counts once it is sent
         sent_at = self._clock()
         # Cut the call at its attempt deadline only if a retry could still follow: at least
         # the expected call (plus the cancellation grace) would be left. Otherwise cutting
@@ -1895,6 +2027,9 @@ class DecisionGateway:
         state = self._keys[slot.key_id]
         state.orphans += 1
         self._check_saturated_by_orphans(slot.key_id, state, check)
+        # An orphan's slot isn't expected to come free: the queued calls predict again, and
+        # with every slot orphaned they fail now instead of waiting out their allowance.
+        self._queue_moved(slot.key_id, state)
         self._orphaned_calls += 1
         self._orphans.add(call)
         call.add_done_callback(self._orphan_done)
@@ -2029,10 +2164,11 @@ class DecisionGateway:
 
     def _queue_moved(self, key_id: str, state: _KeyState) -> None:
         """Wake every waiter to re-check its turn and its predicted wait."""
+        state.moves += 1
         for waiter in state.waiters:
             if waiter.wake is not None and not waiter.wake.done():
                 waiter.wake.set_result(None)
-        if state.in_flight == 0 and not state.waiters:
+        if state.in_flight == 0 and not state.waiters and not state.starting:
             self._keys.pop(key_id, None)
 
     def _admission_failed(
@@ -2077,30 +2213,31 @@ class DecisionGateway:
 
     async def _wait_for_slot(self, check: _Check) -> _Slot | Failed:
         key_id = check.key_id
-        state = self._keys.setdefault(key_id, _KeyState())
         rule = self._admission
         rate = self._rate
 
-        if (refusal := self._breaker_refusal(check)) is not None:
-            self._queue_moved(key_id, state)  # drops the entry if it was just created
-            return refusal  # a retry after the breaker opened: no slot, no queue
-        if rate is not None and (capped := rate.cap_refusal()) is not None:
-            # The daily request count or the monthly spend is used up (M3-10): no wait helps.
-            self._queue_moved(key_id, state)
-            return self._token_refusal(check, capped.message, capped.retry_after_s, capped.cause)
-        if (over_share := self._charge_quota(check)) is not None:
-            # M3-07, M3-08: the tenant's share or the consumer's allowance is spent. Refused
+        # A breaker refusal here is a retry after the breaker opened: no slot, no queue.
+        if (refused := self._breaker_refusal(check)) is None:
+            # The daily request count or the monthly spend used up (M3-10: no wait helps),
+            # or the tenant's share or the consumer's allowance spent (M3-07, M3-08): refused
             # before queueing, so a noisy tenant's excess never takes a place in the line.
-            self._queue_moved(key_id, state)
-            return over_share
+            refused = await self._enter_limits(check)
+            if refused is None:
+                refused = self._breaker_refusal(check)  # it may have opened while we waited
+        state = self._keys.setdefault(key_id, _KeyState())  # no await from here to a start
+        if refused is not None:
+            self._queue_moved(key_id, state)  # drops the entry if it was just created
+            return refused
         if check.probe:
             # While the breaker is open nothing else is sent on the key, so the probe
             # doesn't queue. If the slots are still held (calls from before the breaker
             # opened, or orphans), it fails at once like any check that can't fit.
             load = self._load(key_id, state)
-            if rule.can_start(load):
-                started = self._start(check, state)
+            if rule.can_start(load) and not state.starting:
+                started = await self._start(check, state)
                 if not isinstance(started, float):
+                    if isinstance(started, Failed):
+                        self._queue_moved(key_id, state)
                     return started
                 self._queue_moved(key_id, state)
                 return self._token_refusal(
@@ -2119,8 +2256,10 @@ class DecisionGateway:
         if (full := self._group_room(check, state)) is not None:
             return full  # the whole group or none of it
         if not state.waiters and self._can_start(check, state, self._load(key_id, state)):
-            started = self._start(check, state)
+            started = await self._start(check, state)
             if not isinstance(started, float):
+                if isinstance(started, Failed):
+                    self._queue_moved(key_id, state)
                 return started
             # A slot is free but the bucket lacks the tokens: queue for them.
         quota = self._quota
@@ -2178,9 +2317,14 @@ class DecisionGateway:
         next_start_at = getattr(rule, "next_start_at", None)  # optional
         try:
             while True:
+                # What the rate store is asked comes first: nothing below awaits until the
+                # waiter sleeps, so what it reads of the queue is how the queue is.
+                capped, level = None, 0.0
+                if rate is not None:
+                    capped, level = await self._queue_view(rate)
                 if (refusal := self._breaker_refusal(check)) is not None:
                     return refusal
-                if rate is not None and (capped := rate.cap_refusal()) is not None:
+                if capped is not None:
                     return self._token_refusal(
                         check, capped.message, capped.retry_after_s, capped.cause
                     )
@@ -2199,13 +2343,20 @@ class DecisionGateway:
                 ahead_waiters = tuple(state.waiters)[:ahead]
                 load = self._load(key_id, state, ahead_waiters)
                 remaining = check.deadline - load.now
-                queue_left = check.queue_deadline - load.now
+                # M3-09: once a sibling chunk has been sent, the check is paid for in part, so
+                # this chunk waits as long as the budget still covers its call.
+                part_sent = check.group is not None and check.group.sibling_sent(check.group_index)
+                queue_left = (
+                    remaining - check.expected_latency
+                    if part_sent
+                    else check.queue_deadline - load.now
+                )
                 token_wait = 0.0
                 if rate is not None:
-                    token_wait = rate.predicted_wait_s(
+                    token_wait = rate.wait_from_level(
+                        level,
                         check.rate_tokens,
                         ahead_tokens=sum(w.tokens for w in ahead_waiters),
-                        now=load.now,
                     )
                 if ahead == 0 and self._can_start(check, state, load):
                     if check.expected_latency > remaining:
@@ -2217,7 +2368,8 @@ class DecisionGateway:
                             f"call {check.expected_latency * 1000:.0f} ms; model not called",
                             0.0,
                         )
-                    started = self._start(check, state)
+                    moves = state.moves
+                    started = await self._start(check, state, waiter)
                     if not isinstance(started, float):
                         if isinstance(started, _Slot):
                             state.waiters.remove(waiter)
@@ -2225,6 +2377,19 @@ class DecisionGateway:
                         return started
                     token_wait = max(token_wait, started)  # another gateway took the tokens
                     rule_wait = 0.0
+                    if self._store_waits():
+                        # The store took a while. If the queue moved meanwhile (tokens may be
+                        # back) nothing could wake this waiter: it looks again, while its
+                        # allowance lasts. Otherwise what was read before is old.
+                        if state.moves != moves and self._clock() < check.queue_deadline:
+                            continue
+                        load = self._load(key_id, state, ahead_waiters)
+                        remaining = check.deadline - load.now
+                        queue_left = (
+                            remaining - check.expected_latency
+                            if part_sent
+                            else check.queue_deadline - load.now
+                        )
                 else:
                     rule_wait = rule.predicted_wait_s(
                         load, ahead=ahead, expected_call_s=check.expected_latency
@@ -2241,12 +2406,18 @@ class DecisionGateway:
                     # the queue allowance, has passed.
                     if not timer.cancelled() and (timer_exc := timer.exception()) is not None:
                         raise timer_exc  # a broken injected sleep
-                    return self._refuse_wait(
-                        check,
-                        by_tokens,
-                        wait,
-                        f"{timer_ends} ran out while queued for key {key_id!r}; model not called",
-                    )
+                    if not (part_sent and timer_ends == "queue allowance"):
+                        return self._refuse_wait(
+                            check,
+                            by_tokens,
+                            wait,
+                            f"{timer_ends} ran out while queued for key {key_id!r}; "
+                            "model not called",
+                        )
+                    # A sibling was sent while this chunk waited on its allowance: from here
+                    # only the budget ends the wait, on a new timer below.
+                    self._release(timer)
+                    timer = None
                 if wait + check.expected_latency > remaining:
                     return self._refuse_wait(
                         check,
@@ -2256,16 +2427,6 @@ class DecisionGateway:
                         f"{check.expected_latency * 1000:.0f} ms exceeds the remaining budget "
                         f"{remaining * 1000:.0f} ms ({ahead} queued ahead, "
                         f"{load.in_flight} in flight on key {key_id!r}); model not called",
-                    )
-                if wait > queue_left:
-                    return self._refuse_wait(
-                        check,
-                        by_tokens,
-                        wait,
-                        f"predicted {what} {wait * 1000:.0f} ms exceeds the remaining "
-                        f"queue allowance {max(0.0, queue_left) * 1000:.0f} ms ({ahead} queued "
-                        f"ahead, {load.in_flight} in flight on key {key_id!r}); "
-                        "model not called",
                     )
                 waiter.wake = asyncio.get_running_loop().create_future()
                 if timer is None:
@@ -2302,8 +2463,9 @@ class DecisionGateway:
 
     def _can_start(self, check: _Check, state: _KeyState, load: KeyLoad) -> bool:
         """The rule allows a start now and, for a non-production call, it would not take more
-        than its share of the key's slots (production always has the rest)."""
-        if not self._admission.can_start(load):
+        than its share of the key's slots (production always has the rest). No start while
+        another is waiting for the rate store."""
+        if state.starting or not self._admission.can_start(load):
             return False
         if not check.non_production or check.probe:
             return True
@@ -2498,24 +2660,188 @@ class DecisionGateway:
         if victim.wake is not None and not victim.wake.done():
             victim.wake.set_result(None)
 
-    def _start(self, check: _Check, state: _KeyState) -> _Slot | Failed | float:
+    async def _start(
+        self, check: _Check, state: _KeyState, waiter: _Waiter | None = None
+    ) -> _Slot | Failed | float:
         """The key's rule says a slot is free: take it, with the call's token reservation
-        (M3-10) when a limiter is on. Nothing awaits between the reservation and the slot.
-        Returns the slot, the refusal if a cap is reached, or (when the bucket lacks the
-        tokens) the seconds until it holds them, with no slot taken."""
-        if (daily := self._daily_refusal(check)) is not None:
-            return daily
+        (M3-10) when a limiter is on. Returns the slot, the refusal if a cap is reached, or
+        (when the bucket lacks the tokens) the seconds until it holds them, with no slot
+        taken.
+
+        With an in-process store nothing awaits between the reservation and the slot. With
+        one reached over a network the key is marked as starting while it answers, so no
+        other call on it starts meanwhile; then the breaker, the waiter's place and the
+        budget are looked at again, and a reservation that can't be used is given back."""
+        daily = self._daily_guard(check)
         rate = self._rate
-        if rate is None:
+        if rate is None and daily is None:
             return self._take_slot(check, state)
-        reserved = rate.reserve(check.rate_tokens, now=self._clock())
+        guards = () if daily is None else (daily[0],)
+        if rate is None:
+            take = RateTake(limits=guards)
+
+            def read(taken: RateTaken) -> Reservation | CapRefusal | LimitOver | float | None:
+                return None if taken.over is None else LimitOver(taken.over)
+
+        else:
+            take, read = rate.plan_reserve(check.rate_tokens, limits=guards)
+
+        def undo(taken: RateTaken) -> RatePost:
+            got = read(taken)
+            if rate is None or not isinstance(got, Reservation):
+                return RatePost()
+            return rate.reconcile_post(got, 0)
+
+        waits = self._store_waits()
+        if waits:
+            state.starting = True
+        try:
+            reserved = read(await self._take(take, undo=undo))
+        except BaseException:
+            if waits:
+                state.starting = False
+                self._queue_moved(check.key_id, state)  # drops the entry if nothing is left
+            raise
+        if waits:
+            state.starting = False
+            # Whoever waited for this start looks again once it has taken its slot or not:
+            # nothing below awaits.
+            self._wake(state)
+        if isinstance(reserved, LimitOver):
+            assert daily is not None
+            return self._share_refused(check, daily[1]())
         if isinstance(reserved, CapRefusal):
             return self._token_refusal(
                 check, reserved.message, reserved.retry_after_s, reserved.cause
             )
         if isinstance(reserved, float):
             return reserved
+        if waits and (late := self._moved_on(check, waiter)) is not None:
+            if rate is not None and reserved is not None:
+                self._send(rate.reconcile_post(reserved, 0), waits=check.timing.posts)
+            return late
         return self._take_slot(check, state, reserved)
+
+    def _moved_on(self, check: _Check, waiter: _Waiter | None) -> Failed | None:
+        """Why a call that now has its tokens can't start after all: what happened while the
+        rate store answered."""
+        if (refusal := self._breaker_refusal(check)) is not None:
+            return refusal
+        if waiter is not None and waiter.evicted is not None:
+            return self._admission_failed(check, REASON_ADMISSION_QUEUE_FULL, waiter.evicted, None)
+        if check.deadline - self._clock() <= 0:
+            return self._admission_failed(
+                check,
+                REASON_ADMISSION_WAIT,
+                "the budget ran out while the rate store answered; model not called",
+                0.0,
+            )
+        return None
+
+    # ------------------------------------------------------------------ the rate store's calls
+
+    def _limits_store(self) -> TokenRateStore:
+        return self._rate.store if self._rate is not None else self._rate_store
+
+    def _store_waits(self) -> bool:
+        """Whether the rate store is awaited (:class:`AwaitableRateStore`)."""
+        return getattr(self._limits_store(), "take_async", None) is not None
+
+    async def _take(
+        self, take: RateTake, *, undo: Callable[[RateTaken], RatePost] | None = None
+    ) -> RateTaken:
+        """One step of the rate store; nothing is asked for an empty one. A store reached
+        over a network is awaited, and may take the step although the caller is cancelled
+        meanwhile: ``undo`` then gives back what it took."""
+        if not take:
+            return RateTaken()
+        store = self._limits_store()
+        if not self._store_waits():
+            return store.take(take, now=self._clock())
+        asked = asyncio.ensure_future(store.take_async(take, now=self._clock()))
+        self._track(asked)
+        try:
+            return await asyncio.shield(asked)
+        except asyncio.CancelledError:
+            if undo is not None:
+                asked.add_done_callback(lambda done: self._give_back(done, undo))
+            raise
+
+    def _give_back(
+        self, done: asyncio.Future[RateTaken], undo: Callable[[RateTaken], RatePost]
+    ) -> None:
+        if done.cancelled() or done.exception() is not None:
+            return
+        try:
+            self._send(undo(done.result()))
+        except Exception:
+            logger.exception("what a cancelled check took could not be given back")
+
+    async def _queue_view(self, rate: TokenRateLimiter) -> tuple[CapRefusal | None, float]:
+        """What a queued call looks at in the rate store: a reached cap, and the bucket's
+        level. With a store reached over a network, the waiters that wake together share one
+        read, or the reads would grow with the square of the queue."""
+        if not self._store_waits():
+            capped = rate.cap_of(self._limits_store().take(rate.cap_take(), now=self._clock()))
+            if capped is not None:
+                return capped, 0.0
+            return None, rate.store.level(rate.project_id, **rate.level_kwargs(self._clock()))
+        view = self._view
+        if view is None or view.done():
+            view = self._view = asyncio.ensure_future(self._read_queue_view(rate))
+            self._track(view)
+        return await asyncio.shield(view)
+
+    async def _read_queue_view(self, rate: TokenRateLimiter) -> tuple[CapRefusal | None, float]:
+        taken, level = await asyncio.gather(
+            self._take(rate.cap_take()),
+            rate.store.level_async(rate.project_id, **rate.level_kwargs(self._clock())),
+        )
+        return rate.cap_of(taken), level
+
+    def _send(
+        self,
+        post: RatePost,
+        then: Callable[[RatePosted], None] | None = None,
+        waits: list[asyncio.Future[Any]] | None = None,
+    ) -> None:
+        """Make a step's writes, and ``then`` with their results. A store reached over a
+        network is written in the background; ``waits`` is the check's list of the writes it
+        waits for before it returns, so that the next check finds them made."""
+        if not post:
+            return
+        store = self._limits_store()
+        if not self._store_waits():
+            posted = store.post(post, now=self._clock())
+            if then is not None:
+                then(posted)
+            return
+        written = asyncio.ensure_future(store.post_async(post, now=self._clock()))
+        self._track(written)
+
+        def after(done: asyncio.Future[RatePosted]) -> None:
+            if done.cancelled():
+                return
+            try:
+                posted = done.result()
+                if then is not None:
+                    then(posted)
+            except Exception:
+                logger.exception("a write to the rate store failed")
+
+        written.add_done_callback(after)
+        if waits is not None:
+            waits.append(written)
+
+    def _track(self, task: asyncio.Future[Any]) -> None:
+        self._store_tasks.add(task)
+        task.add_done_callback(self._store_tasks.discard)
+
+    @staticmethod
+    def _wake(state: _KeyState) -> None:
+        for waiter in state.waiters:
+            if waiter.wake is not None and not waiter.wake.done():
+                waiter.wake.set_result(None)
 
     def _refuse_wait(self, check: _Check, by_tokens: bool, wait: float, message: str) -> Failed:
         """A queued call that can't be served in time: ``token_rate`` when the bucket is the
@@ -2576,10 +2902,11 @@ class DecisionGateway:
     def _settle(self, check: _Check, actual_tokens: int | None) -> None:
         """Reconcile the call's token reservation with the provider's usage (M3-10). ``None``
         keeps it (usage unknown); ``0`` for a call that was never sent returns it whole."""
-        self._settle_quota(check, actual_tokens)
+        quota_post = self._settle_quota_post(check, actual_tokens)
         reservation, check.reservation = check.reservation, None
         rate = self._rate
         if rate is None or reservation is None:
+            self._send(quota_post, waits=check.timing.posts)
             return
         meter = self._meter
         if isinstance(meter, TokenRateMeter) and actual_tokens != 0:
@@ -2590,11 +2917,20 @@ class DecisionGateway:
                 reservation.tokens,
                 actual_tokens,
             )
-        self._crossed(check, rate.reconcile(reservation, actual_tokens, now=self._clock()))
-        if actual_tokens is not None and actual_tokens < reservation.tokens:
-            key = self._keys.get(check.key_id)
-            if key is not None:
-                self._queue_moved(check.key_id, key)  # tokens came back: waiters re-check
+        rate_post = rate.reconcile_post(reservation, actual_tokens)
+        returned = actual_tokens is not None and actual_tokens < reservation.tokens
+
+        def settled(posted: RatePosted) -> None:
+            if rate_post:
+                total = posted.totals[len(quota_post.spends)]
+                self._crossed(check, rate.reconcile_crossings(rate_post, total))
+            if returned:
+                key = self._keys.get(check.key_id)
+                if key is not None:
+                    self._queue_moved(check.key_id, key)  # tokens came back: waiters re-check
+
+        # One step for the tenant's and the project's.
+        self._send(quota_post + rate_post, settled, check.timing.posts)
 
     def _crossed(self, check: _Check, crossings: tuple[Crossing, ...]) -> None:
         """80% (warning) and 100% (page) of the daily count or the monthly spend."""
@@ -2614,8 +2950,14 @@ class DecisionGateway:
                         f"project {self._project_id()!r} has used {percent}% of its "
                         f"{'daily request cap' if daily else 'monthly spend cap'}: {what}"
                         + ("; checks fail fast as quota_exhausted" if percent >= 100 else "")
-                        + ". Counted since this process started: the counters restart at zero "
-                        "after a restart, so check Google's usage and billing for the true figure"
+                        + (
+                            ". Counted by the shared store (while it is down, by this copy "
+                            "alone), so check Google's usage and billing for the true figure"
+                            if self._store_waits()
+                            else ". Counted since this process started: the counters restart at "
+                            "zero after a restart, so check Google's usage and billing for the "
+                            "true figure"
+                        )
                     ),
                     key_id=check.key_id,
                     tenant_id=check.tenant_id,
@@ -2683,78 +3025,139 @@ class DecisionGateway:
 
     # ------------------------------------------------------- tenant quotas (M3-07, M3-08)
 
-    def _charge_quota(self, check: _Check) -> Failed | None:
-        """Charge the check's first call to its tenant's share, or its consumer's allowance;
-        the refusal if that is spent. The retry and a breaker probe are never charged."""
-        charger = self._charger
-        if charger is None or check.charged or check.probe:
-            return None
-        check.charged = True
-        if check.group is not None:
-            charged = self._group_charge(check, charger)
+    async def _enter_limits(self, check: _Check) -> Failed | None:
+        """What a check must pass before it may queue, in one step of the rate store: the
+        project's caps, and the charge of its first call to its tenant's share or its
+        consumer's allowance. The refusal if one of them says no, with nothing taken. The
+        retry and a breaker probe are never charged."""
+        rate, charger = self._rate, self._charger
+        if charger is None or check.charged or check.probe or check.group is not None:
+            if rate is not None:
+                capped = rate.cap_of(await self._take(rate.cap_take()))
+                if capped is not None:
+                    return self._token_refusal(
+                        check, capped.message, capped.retry_after_s, capped.cause
+                    )
+            if charger is None or check.charged or check.probe:
+                return None
+            check.charged = True
+            charged = await self._group_charge(check, charger)  # a chunk of a group (M3-09)
         else:
-            charged = charger.charge(
+            check.charged = True
+            take, read = charger.plan_charge(
                 tenant_id=check.tenant_id,
                 tier=check.tier,
                 consumer=check.consumer,
                 tokens=check.api_tokens,
-                now=self._clock(),
+                limits=() if rate is None else rate.cap_limits(),
             )
+
+            def undo(taken: RateTaken) -> RatePost:
+                got = read(taken)
+                return charger.refund_post(got) if isinstance(got, QuotaCharge) else RatePost()
+
+            charged = read(await self._take(take, undo=undo))
+            if isinstance(charged, LimitOver):
+                check.charged = False  # the project's cap: nothing was taken
+                assert rate is not None
+                capped = rate.cap_refused(charged.index)
+                return self._token_refusal(
+                    check, capped.message, capped.retry_after_s, capped.cause
+                )
         if isinstance(charged, QuotaRefusal):
-            return self._token_refusal(
-                check,
-                charged.message,
-                charged.retry_after_s,
-                charged.cause,
-                exhausted=charged.exhausted,
-                limit=charged.limit,
-            )
+            return self._share_refused(check, charged)
         check.charge = charged
         return None
 
-    def _group_charge(
+    def _share_refused(self, check: _Check, refused: QuotaRefusal) -> Failed:
+        return self._token_refusal(
+            check,
+            refused.message,
+            refused.retry_after_s,
+            refused.cause,
+            exhausted=refused.exhausted,
+            limit=refused.limit,
+        )
+
+    async def _group_charge(
         self, check: _Check, charger: QuotaLimiter | ConsumerAllowances
     ) -> QuotaCharge | QuotaRefusal:
-        """The chunk's charge, taking the whole group's on the first call (all or none): every
-        chunk's tokens go to the tenant in one synchronous step, and if any can't be taken, what
-        was taken is given back and every chunk gets the same refusal (M3-09)."""
+        """The chunk's charge, taking the whole group's on the first call (all or none): if
+        any chunk's tokens can't be taken, what was taken is given back and every chunk gets
+        the same refusal (M3-09). With an in-process store it is one synchronous step; with
+        one reached over a network the other chunks wait for the first one's."""
         group = check.group
         assert group is not None
         if not group.attempted:
             group.attempted = True
-            now = self._clock()
-            taken: list[QuotaCharge] = []
-            try:
-                for tokens in group.tokens:
-                    charged = charger.charge(
-                        tenant_id=check.tenant_id,
-                        tier=check.tier,
-                        consumer=check.consumer,
-                        tokens=tokens,
-                        now=now,
-                    )
-                    if isinstance(charged, QuotaRefusal):
-                        group.refusal = charged
-                        break
-                    taken.append(charged)
-            except Exception:  # a store that fails mid-group: nothing is kept
-                logger.exception("a chunk group's quota charge failed")
-                group.refusal = QuotaRefusal(
-                    CAUSE_TENANT_TOKENS,
-                    FALLBACK_RETRY_AFTER_MS / 1000,
-                    "token_rate: the tenant's share could not be charged; model not called",
-                )
-            if group.refusal is not None:
-                for done in taken:  # give back what was taken, each on its own
-                    try:
-                        charger.refund(done, now=now)
-                    except Exception:
-                        logger.exception("a chunk group's quota refund failed")
+            if self._store_waits():
+                group.charging = asyncio.ensure_future(self._charge_group_awaited(check, charger))
+                self._track(group.charging)
             else:
-                group.charges = taken
+                self._charge_group_now(check, charger)
+        if group.charging is not None:
+            await asyncio.shield(group.charging)
         if group.refusal is not None:
             return group.refusal
         return group.charges[check.group_index]
+
+    def _charge_group_now(self, check: _Check, charger: QuotaLimiter | ConsumerAllowances) -> None:
+        group = check.group
+        assert group is not None
+        now = self._clock()
+        taken: list[QuotaCharge] = []
+        try:
+            for tokens in group.tokens:
+                charged = charger.charge(
+                    tenant_id=check.tenant_id,
+                    tier=check.tier,
+                    consumer=check.consumer,
+                    tokens=tokens,
+                    now=now,
+                )
+                if isinstance(charged, QuotaRefusal):
+                    group.refusal = charged
+                    break
+                taken.append(charged)
+        except Exception:  # a store that fails mid-group: nothing is kept
+            logger.exception("a chunk group's quota charge failed")
+            group.refusal = _group_not_charged()
+        if group.refusal is not None:
+            for done in taken:  # give back what was taken, each on its own
+                try:
+                    charger.refund(done, now=now)
+                except Exception:
+                    logger.exception("a chunk group's quota refund failed")
+        else:
+            group.charges = taken
+
+    async def _charge_group_awaited(
+        self, check: _Check, charger: QuotaLimiter | ConsumerAllowances
+    ) -> None:
+        group = check.group
+        assert group is not None
+        taken: list[QuotaCharge] = []
+        try:
+            for tokens in group.tokens:
+                take, read = charger.plan_charge(
+                    tenant_id=check.tenant_id,
+                    tier=check.tier,
+                    consumer=check.consumer,
+                    tokens=tokens,
+                )
+                charged = read(await self._take(take))
+                if isinstance(charged, QuotaRefusal):
+                    group.refusal = charged
+                    break
+                taken.append(charged)
+        except Exception:
+            logger.exception("a chunk group's quota charge failed")
+            group.refusal = _group_not_charged()
+        if group.refusal is not None:
+            for done in taken:
+                self._send(charger.refund_post(done))
+        else:
+            group.charges = taken
 
     def check_group(self, inputs: Sequence[str], questions: Mapping[str, Question]) -> CheckGroup:
         """The group of one check's chunk calls (``inputs``, one per chunk, all with the same
@@ -2775,54 +3178,72 @@ class DecisionGateway:
             ),
         )
 
-    def _daily_refusal(self, check: _Check) -> Failed | None:
-        """The tenant's daily share (or the consumer's) ran out while the call was queued
-        (checked again as it takes its slot, so a queue can't carry a tenant or a consumer
-        past its share)."""
+    def _daily_guard(self, check: _Check) -> tuple[CounterLimit, Callable[[], QuotaRefusal]] | None:
+        """The tenant's daily share (or the consumer's), asked again as a queued call takes
+        its slot, so a queue can't carry a tenant or a consumer past its share: the limit,
+        and the refusal if it is reached. None when there is nothing to ask."""
         charger, charge = self._charger, check.charge
         if charger is None or charge is None or charge.counted:
             return None
         if charge.consumer != USAGE_PRODUCTION:
             allowances = charger.allowances if isinstance(charger, QuotaLimiter) else charger
-            refused = allowances.daily_refusal(charge.consumer)
-        elif isinstance(charger, QuotaLimiter) and charge.quota is not None:
-            refused = charger.daily_refusal(check.tenant_id, check.tier)
-        else:
-            return None
-        if refused is None:
-            return None
-        return self._token_refusal(
-            check,
-            refused.message,
-            refused.retry_after_s,
-            refused.cause,
-            exhausted=refused.exhausted,
-            limit=refused.limit,
-        )
+            guard = allowances.daily_guard(charge.consumer)
+            if guard is None:
+                return None
+            return guard, lambda: allowances.daily_refused(charge.consumer)
+        if isinstance(charger, QuotaLimiter) and charge.quota is not None:
+            return (
+                charger.daily_guard(check.tenant_id, check.tier),
+                lambda: charger.daily_refused(check.tenant_id, check.tier),
+            )
+        return None
 
     def _refund_quota(self, check: _Check) -> None:
         """The call was never sent: give back what the check took from its share."""
         charge, check.charge = check.charge, None
         if self._charger is not None and charge is not None:
-            self._charger.refund(charge, now=self._clock())
+            self._send(self._charger.refund_post(charge), waits=check.timing.posts)
 
-    def _settle_quota(self, check: _Check, actual_tokens: int | None) -> None:
-        """The first call is over: ``0`` means it was never sent (give the share back), a
-        number corrects the tokens taken, and ``None`` (usage unknown) keeps them."""
-        if actual_tokens == 0:
-            self._refund_quota(check)
-            return
+    def _settle_quota_post(self, check: _Check, actual_tokens: int | None) -> RatePost:
+        """The writes that end the first call's charge: ``0`` means it was never sent (give
+        the share back), a number corrects the tokens taken, and ``None`` (usage unknown)
+        keeps them."""
+        if actual_tokens is None:
+            check.charge = None
+            return RatePost()
         charge, check.charge = check.charge, None
-        if self._charger is not None and charge is not None and actual_tokens is not None:
-            self._charger.reconcile(charge, actual_tokens, now=self._clock())
+        if self._charger is None or charge is None:
+            return RatePost()
+        if actual_tokens == 0:
+            return self._charger.refund_post(charge)
+        return self._charger.reconcile_post(charge, actual_tokens)
+
+    def _count_sent(self, check: _Check) -> None:
+        """The call was sent: count it against the project's day and, for the first call,
+        the tenant's (or the consumer's), in one step."""
+        rate, charger, charge = self._rate, self._charger, check.charge
+        rate_post = RatePost() if rate is None else rate.sent_post()
+        quota_post = RatePost()
+        if charger is not None and charge is not None:
+            quota_post = charger.sent_post(charge)
+        self._quota_sent(check)
+
+        def counted(posted: RatePosted) -> None:
+            if rate is not None:
+                self._crossed(check, rate.sent_crossings(posted.counts[0]))
+            if quota_post:
+                count = posted.counts[len(rate_post.counts)]
+                for crossing in charger.sent_crossings(charge, count):
+                    self._tenant_crossed(check, crossing)
+
+        self._send(rate_post + quota_post, counted, check.timing.posts)
 
     def _quota_sent(self, check: _Check) -> None:
-        """The first call was sent: count it against the tenant's daily share and meter its
-        usage (the tenant's, or the non-production consumer's)."""
+        """The first call was sent: meter its usage (the tenant's, or the non-production
+        consumer's)."""
         quota, charge = self._charger, check.charge
         if quota is None or charge is None:
             return
-        crossings = quota.count_sent(charge)
         meter = self._meter
         if isinstance(meter, QuotaMeter):
             if charge.consumer == USAGE_PRODUCTION:
@@ -2844,8 +3265,6 @@ class DecisionGateway:
                     charge.consumer,
                     charge.tokens or check.api_tokens,
                 )
-        for crossing in crossings:
-            self._tenant_crossed(check, crossing)
 
     def _tenant_crossed(self, check: _Check, crossing: QuotaCrossing) -> None:
         """80% and 100% of a tenant's daily share: a warning for the tenant's admins."""
@@ -3124,7 +3543,11 @@ class DecisionGateway:
                 cause = "failure_rate"
         if cause is not None:
             delay = cfg.probe_initial_delay_s
-            self._degraded[key] = _Degraded(next_probe_at=now + delay, delay=delay, cause=cause)
+            opened = _Degraded(next_probe_at=now + delay, delay=delay, cause=cause)
+            self._degraded[key] = opened
+            opened.shared = self._tell_store(
+                lambda store, scope: store.trip(scope, cause, delay), key
+            )
             health.calls.clear()
             health.consecutive = 0
             health.run_tenants.clear()
@@ -3158,12 +3581,117 @@ class DecisionGateway:
 
     def _close_degraded(self, key_id: str, cause: str) -> None:
         """The provider answers again on ``key_id`` (a probe), or an operator lifted the hold."""
+        if cause != CLOSED_ELSEWHERE:
+            self._tell_store(lambda store, scope: store.close(scope), key_id)
         if self._degraded.pop(key_id, None) is None:
             return
         self._health.pop(key_id, None)
         logger.info("provider answering again on key %r (%s); checks call it again", key_id, cause)
-        if cause != "operator":  # the operator's lift raises one notice for all keys
+        # The operator's lift raises one notice for all keys, and the copy whose probe was
+        # answered raises the notice for the others.
+        if cause not in ("operator", CLOSED_ELSEWHERE):
             self._emit_recovered(cause, key_id)
+
+    # -------------------------------------------------- provider health across copies (M7-10)
+
+    def _scope(self, key_id: str) -> str:
+        return f"{self._project_id() or 'default'}:{key_id}"
+
+    def _tell_store(self, op: Callable[[SharedHealth, str], object], key_id: str) -> bool:
+        """Whether ``op`` reached the shared store. False without one, or while it is down."""
+        store = self._shared_health
+        if store is None:
+            return False
+        try:
+            op(store, self._scope(key_id))
+        except SharedStoreUnavailable:
+            return False
+        return True
+
+    def _sync_health(self, key_id: str, *, now_please: bool = False) -> None:
+        """Take over what the shared store says about ``key_id`` and the operator's hold, at
+        most every :data:`HEALTH_READ_INTERVAL_S`. While it is down this copy keeps what it has."""
+        store = self._shared_health
+        if store is None:
+            return
+        now = self._clock()
+        if not now_please and self._health_read is not None:
+            read_key, read_at = self._health_read
+            if read_key == key_id and now - read_at < HEALTH_READ_INTERVAL_S:
+                return
+        self._health_read = (key_id, now)
+        try:
+            view = store.read(self._scope(key_id))
+        except SharedStoreUnavailable:
+            return
+        self._apply_shared_hold(view.hold)
+        self._apply_shared_breaker(key_id, view.breaker)
+
+    def _apply_shared_hold(self, hold: SharedHold | None) -> None:
+        if hold is None:
+            return  # never set, or lost by the store: neither lifts a hold
+        adopt, self._hold_adopt = self._hold_adopt, False
+        if hold.version == self._hold_seen:
+            return
+        self._hold_seen = hold.version
+        if not adopt:
+            self._set_hold(hold.held)
+
+    def _apply_shared_breaker(self, key_id: str, breaker: SharedBreaker | None) -> None:
+        local = self._degraded.get(key_id)
+        if breaker is None:
+            if local is not None and local.shared:
+                self._close_degraded(key_id, CLOSED_ELSEWHERE)
+            return
+        next_probe_at = self._clock() + breaker.probe_in_s
+        if local is None:
+            self._degraded[key_id] = _Degraded(
+                next_probe_at, breaker.delay_s, breaker.cause, shared=True
+            )
+            self._health.pop(key_id, None)
+            # The copy that opened it raised the alert.
+            logger.warning(
+                "provider degraded for key %r (%s), as another copy found", key_id, breaker.cause
+            )
+            self._wake_all()
+        else:
+            local.next_probe_at, local.delay, local.shared = next_probe_at, breaker.delay_s, True
+
+    def _claim_shared_probe(self, key_id: str, degraded: _Degraded, delay_s: float) -> str:
+        """Whose turn the due probe is. This copy's own if the breaker is not shared, or the
+        store can't be asked."""
+        store = self._shared_health
+        if store is None or not degraded.shared:
+            return PROBE_CLAIMED
+        try:
+            return store.claim_probe(self._scope(key_id), delay_s)
+        except SharedStoreUnavailable:
+            return PROBE_CLAIMED
+
+    def _give_back_probe(self, key_id: str, degraded: _Degraded, delay_s: float) -> None:
+        """A probe that told nothing about the provider: undo its back-off step and allow
+        another after the initial delay."""
+        wait = self._config.probe_initial_delay_s
+        degraded.delay = delay_s
+        degraded.next_probe_at = self._clock() + wait
+        if degraded.shared:
+            self._tell_store(
+                lambda store, scope: store.schedule_probe(scope, delay_s, wait), key_id
+            )
+
+    def _share_hold(self, held: bool) -> bool | None:
+        store = self._shared_health
+        if store is None:
+            return None
+        try:
+            if not held:
+                store.close(self._scope(self._safe_key_id()))
+            self._hold_seen = store.set_hold(held)
+        except SharedStoreUnavailable:
+            self._hold_adopt = self._hold_seen is None
+            return False
+        self._hold_adopt = False
+        return True
 
     def _emit_recovered(self, cause: str, key_id: str | None = None) -> None:
         self._emit(

@@ -24,7 +24,7 @@ model: a median of ``band base (by input size) + window + 2 ms x questions``, a 
 body, and a small tail. The bands and the slope are read from ``GatewayConfig``, never copied.
 ``window`` is the time-window shift (0 to the 380 ms allowance); the default is its midpoint,
 and ``--slow-window`` uses the whole allowance. It is a parameterised model, to be re-fitted
-by the second-region profile (``capacity/load_live.py``, not run).
+by the second-region profile (``capacity/load_live.py``; not yet run from a second region).
 
 **What is measured, and what is not.** Requests and tokens are counted at the model: every
 provider call the gateway started (a retry is a second call, a call it cancelled still counts)
@@ -416,6 +416,8 @@ class LoadConfig:
     """The capacity model's tier name, for every pool."""
     in_flight: int | None = None
     """``gateway.max_in_flight_per_key``; None keeps the engine's default (4)."""
+    burst_capacity_s: float | None = None
+    """The token-rate limiter's ``burst_capacity_s``; None keeps the engine's default (5)."""
     latency: LatencyModel = field(default_factory=LatencyModel)
     step_gap_s: float = DEFAULT_STEP_GAP_S
     tool_run_s: float = DEFAULT_TOOL_RUN_S
@@ -482,6 +484,8 @@ def engine_settings(config: LoadConfig, floor_version: int) -> Any:
         token_rate["requests_per_day"] = limits.requests_per_day
     if limits.monthly_cap_usd is not None:
         token_rate["monthly_spend_cap_usd"] = limits.monthly_cap_usd
+    if config.burst_capacity_s is not None:
+        token_rate["burst_capacity_s"] = config.burst_capacity_s
     mapping: dict[str, Any] = {
         "environment": "test",
         "platform": {"min_floor_version": floor_version},
@@ -1090,15 +1094,25 @@ def _pct(x: float | None) -> str:
     return "-" if x is None else f"{x * 100:.1f}%"
 
 
-def render_markdown(rep: Mapping[str, Any]) -> str:
+def render_markdown(rep: Mapping[str, Any], *, live: bool) -> str:
+    """The report as Markdown. ``live`` says what was measured: calls to the provider in real
+    time, or the offline fake on a virtual clock. The heading and the first line say which, so
+    it has no default: every caller states it."""
     cfg = rep["config"]
+    mode = (
+        "live: the provider's API, measured latency, real time"
+        if live
+        else "offline: fake model, modelled latency, virtual clock"
+    )
+    elapsed = f"{rep['virtual_seconds'] / 60:.1f} {'real' if live else 'virtual'} minutes"
+    sent = "The calls went to the provider." if live else "No provider was called."
     out = [
-        "# M3-09 load test (offline: fake model, modelled latency, virtual clock)",
+        f"# M3-09 load test ({mode})",
         "",
         f"Offered {cfg['turns_per_minute']:g} turns/min for {cfg['minutes']:g} min "
         f"({cfg['tier']}, seed {cfg['seed']}): {rep['turns']:,} turns, {rep['checks']:,} checks, "
         f"{rep['provider_calls']:,} provider calls "
-        f"({rep['virtual_seconds'] / 60:.1f} virtual minutes). No provider was called.",
+        f"({elapsed}). {sent}",
         "",
         "## What a turn costs",
         "",
@@ -1160,10 +1174,12 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
         out += [
             f"- The engine's limiter holds the pool at {TESTED_FLAT_OCCUPANCY:.0%} of tokens/min: "
             f"it queues above {p['limiter_ceiling_turns_per_minute']:,.1f} turns/min.",
-            f"- Admission control ({p['admission']['in_flight']} calls in flight on a key, "
-            f"mean call {p['admission']['mean_call_s'] * 1000:,.0f} ms) passes about "
-            f"{_n(p['admission']['ceiling_turns_per_minute'], 1)} turns/min before checks queue "
-            "or fail fast (`admission_wait`).",
+            f"- In-flight room: {p['admission']['in_flight']} calls on a key at a mean "
+            f"{p['admission']['mean_call_s'] * 1000:,.0f} ms a call is about "
+            f"{_n(p['admission']['ceiling_turns_per_minute'], 1)} turns/min **if calls arrived "
+            "evenly**. It is not a load that passes without refusals: it ignores bursts of "
+            "arrivals, a chunked result's calls arriving together and the queue allowances, "
+            "so checks queue, and some can be refused `admission_wait`, well below it.",
             f"- After non-production's share of {p['after_nonproduction']['binding_day']}, "
             f"production may use {p['after_nonproduction']['production_turns_per_day']:,.0f} "
             "turns/day at 70% (M0-03).",
@@ -1254,7 +1270,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     sim.add_argument("--out", default=None, help="write the report here as well")
     args = parser.parse_args(argv)
     report = summarise(simulate(config_from_args(args)))
-    text = json.dumps(report, indent=1, default=str) if args.json else render_markdown(report)
+    text = (
+        json.dumps(report, indent=1, default=str)
+        if args.json
+        else render_markdown(report, live=False)
+    )
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
     print(text)

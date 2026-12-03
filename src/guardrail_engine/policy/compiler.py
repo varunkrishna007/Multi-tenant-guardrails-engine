@@ -22,14 +22,33 @@ Effective values (AC-C9.1):
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr, model_serializer
 
+from guardrail_engine.agent_ids import is_valid_agent_id
 from guardrail_engine.decision.limits import KEY_PATTERN, MAX_KEY_LENGTH
 from guardrail_engine.decision.types import NoulCriteria, NoulQuestion, Question
+from guardrail_engine.deterministic.money import (
+    CURRENCY_PATTERN,
+    MAX_AMOUNT,
+    MAX_DECIMAL_PLACES,
+    AmountPerCall,
+    CombinedLimits,
+    HeldStep,
+    MoneyLimits,
+    PayeeChange,
+    PayeeNotNamed,
+    RunCount,
+    RunTotal,
+    UserCount,
+    UserTotal,
+    decimal_of,
+    valid_amount,
+)
 from guardrail_engine.deterministic.regex import (
     CompiledRegex,
     RegexEngine,
@@ -63,21 +82,44 @@ from guardrail_engine.policy.catalog import (
 )
 from guardrail_engine.policy.document import EXTENDS_REF_PATTERN, ParsedBundle, read_bundle
 from guardrail_engine.policy.errors import ErrorCode, PolicyError, PolicyInvalidError
+from guardrail_engine.policy.json_document import json_path
 from guardrail_engine.policy.lint import CLOSED_QUESTION_RULE, is_blank, is_closed_question
 from guardrail_engine.policy.schema import (
+    DEFAULT_WINDOW_HOURS,
     DETERMINISTIC_ACTIONS,
     ESCALATION_TARGETS,
     FAIL_MODES,
     GUARD_POINTS,
+    MAX_AGENT_PROFILES,
+    MAX_LIMIT_CURRENCIES,
+    MAX_PROFILE_ASSIGNMENTS,
+    MAX_RUN_COUNT_LINE,
+    MAX_USER_COUNT_LINE,
+    MAX_USERS_PER_TENANT,
+    MAX_WINDOW_HOURS,
+    MIN_WINDOW_HOURS,
+    PROFILE_NAME_PATTERN,
+    RESERVED_PROFILE_NAMES,
     RULE_MODES,
+    RUN_LIMIT_ACTIONS,
+    RUN_LIMIT_MODES,
     SEVERITIES,
     STORE_CONTENT,
+    AgentProfile,
+    AgentProfiles,
+    AmountLines,
+    AmountPerCallLimit,
     Bundle,
     Deterministic,
     Escalation,
     GuardPointConfig,
     Override,
     Rule,
+    RunCountLimit,
+    RunLimits,
+    TotalPerRunLimit,
+    UserCountLimit,
+    UserTotalLimit,
 )
 from guardrail_engine.tokens import estimate_question_tokens
 
@@ -114,6 +156,9 @@ class CompiledRule(_Frozen):
     """``escalate`` when the rule may escalate but never block (M4-10, R4.3); None: no cap (the
     catalog rule's default ``block``). None is left out of the canonical JSON, so a policy with
     no capped rule compiles to the bytes it did before the field existed."""
+    profile: str | None = None
+    """The agent profile that has this tenant rule (M8-06), or None. It is a tenant rule in
+    every other way. Left out of the canonical JSON when None, in the same way."""
     provisional: bool
     """The catalog rule's thresholds are not calibrated yet (M1-08, M0-02). The catalog's
     value for floor and pack rules, even when a tenant override lowered them; always False
@@ -124,8 +169,9 @@ class CompiledRule(_Frozen):
     @model_serializer(mode="wrap")
     def _omit_no_cap(self, handler: Any) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        if data.get("max_action") is None:
-            data.pop("max_action", None)
+        for name in ("max_action", "profile"):
+            if data.get(name) is None:
+                data.pop(name, None)
         return data
 
 
@@ -161,6 +207,55 @@ class EffectiveAudit(_Frozen):
     to fix an escalation item's class D mode when the item is routed."""
 
 
+@dataclass(frozen=True, slots=True)
+class ProfileAdditions:
+    """What one agent profile changes of the tenant's deterministic checks (M8-06), compiled."""
+
+    tools: tuple[str, ...] | None = None
+    money_limits: MoneyLimits | None = None
+    granted: tuple[str, ...] = ()
+    """``loosens.tools``."""
+    replaced: tuple[tuple[str, Any], ...] = ()
+    """``loosens.run_limits``: ``(member of MoneyLimits, the limit that takes its place)``."""
+
+    def added_to(self, tenant: GuardPointChecks, guard_point: str) -> GuardPointChecks:
+        """The tenant's checks at ``guard_point`` with this profile's. What it adds **can only
+        tighten:** a tool must be on both lists, and its money limits are judged beside the
+        tenant's. **Only** ``granted`` **and** ``replaced`` **loosen,** and only a tenant's
+        check that is in force there: a grant widens a tool list, and a replacement takes the
+        place of a limit."""
+        allowlist = tenant.tool_allowlist
+        if guard_point in ("plan", "tool_call"):
+            if self.tools is not None:
+                allowlist = (
+                    self.tools
+                    if allowlist is None
+                    else tuple(tool for tool in allowlist if tool in self.tools)
+                )
+            if allowlist is not None:
+                allowlist = (*allowlist, *(t for t in self.granted if t not in allowlist))
+        money, marks = tenant.money_limits, tenant.marks_held_step
+        names = tenant.names_payees
+        if money is not None and self.replaced:  # the tenant's own set, before any is added
+            assert isinstance(money, MoneyLimits)
+            money = replace(money, **dict(self.replaced))
+        added = self.money_limits
+        if added is not None:
+            if guard_point == "tool_call":
+                money = added if money is None else CombinedLimits((*money.sets, added))
+            if guard_point in ("input", "tool_result"):
+                marks = marks or added.marks_held_step
+            if guard_point == "input":
+                names = names or added.names_payees
+        return replace(
+            tenant,
+            tool_allowlist=allowlist,
+            money_limits=money,
+            marks_held_step=marks,
+            names_payees=names,
+        )
+
+
 class CompiledPolicy(_Frozen):
     tenant_id: str
     version: int
@@ -171,23 +266,70 @@ class CompiledPolicy(_Frozen):
     deterministic: Deterministic
     escalation: Escalation
     audit: EffectiveAudit
+    run_limits: RunLimits | None = None
+    """The bundle's money limits (M6-04), None for none: left out of the canonical JSON, so a
+    policy without them compiles to the bytes it did before the field existed."""
+    agent_profiles: AgentProfiles | None = None
+    """The bundle's agent profiles (M8-06), None for none, left out in the same way."""
+    profile_guard_points: dict[str, dict[str, CompiledGuardPoint]] | None = None
+    """For each profile with rules (M8-06), the guard points where it has them, **compiled with
+    its rules beside the floor's, the packs' and the tenant's.** None for none, left out in the
+    same way."""
+    _profiles: Mapping[str, ProfileAdditions] = PrivateAttr(default_factory=dict)
+    """``agent_profiles.profiles``, compiled."""
     _deny_rules: tuple[DenyRule, ...] = PrivateAttr(default=())
     """The bundle's deny patterns, compiled (M3-01). Runtime objects, not part of the
     document: they are not in the canonical JSON, and a policy rebuilt from that JSON has
     none, so a policy is always taken from the compiler."""
+    _money_limits: MoneyLimits | None = PrivateAttr(default=None)
+    """``run_limits``, compiled: a runtime object, as the deny patterns are."""
 
-    def checks_for(self, guard_point: str) -> GuardPointChecks:
+    def guard_point(self, name: str, profile: str | None = None) -> CompiledGuardPoint | None:
+        """The compiled guard point that judges ``profile``'s agents: the profile's own where
+        it has rules there, else the tenant's. None for a name that is no guard point."""
+        if profile is not None and self.profile_guard_points is not None:
+            own = self.profile_guard_points.get(profile, {}).get(name)
+            if own is not None:
+                return own
+        return self.guard_points.get(name)
+
+    def checks_for(self, guard_point: str, profile: str | None = None) -> GuardPointChecks:
+        """The deterministic rules that apply at ``guard_point``: the tenant's, and with
+        ``profile`` (M8-06, a name in ``agent_profiles``) what that profile adds."""
+        tenant = self._tenant_checks(guard_point)
+        if profile is None:
+            return tenant
+        return self._profiles[profile].added_to(tenant, guard_point)
+
+    def _tenant_checks(self, guard_point: str) -> GuardPointChecks:
         """The deterministic rules that apply at ``guard_point`` (M3-01): the bundle's deny
         patterns, and at ``plan`` and ``tool_call`` each guard point's own tool allow-list
         (M3-03 added ``plan``). None for a guard point the tenant disabled (the floor covers
         its own guard points, PF-15)."""
         gp = self.guard_points.get(guard_point)
+        limits = self._money_limits
+        marks = (
+            guard_point in ("input", "tool_result")
+            and limits is not None
+            and limits.held_step is not None
+        )
+        names = guard_point == "input" and limits is not None and limits.names_payees
         if gp is None or not gp.enabled:
+            # a held step is held whoever's rules held it: the floor's marks the run too
+            if marks or names:
+                return GuardPointChecks(marks_held_step=marks, names_payees=names)
             return NO_CHECKS
         allowlist = gp.tool_allowlist if guard_point in ("plan", "tool_call") else None
-        if not self._deny_rules and allowlist is None:
+        money = limits if guard_point == "tool_call" else None
+        if not self._deny_rules and allowlist is None and money is None and not marks and not names:
             return NO_CHECKS
-        return GuardPointChecks(deny_rules=self._deny_rules, tool_allowlist=allowlist)
+        return GuardPointChecks(
+            deny_rules=self._deny_rules,
+            tool_allowlist=allowlist,
+            money_limits=money,
+            marks_held_step=marks,
+            names_payees=names,
+        )
 
     def to_canonical_json(self) -> bytes:
         """Byte-identical for identical inputs (AC-C2.2)."""
@@ -265,6 +407,14 @@ class _Run:
     errors: list[PolicyError] = field(default_factory=list)
     result: CompiledPolicy | None = None
     deny_rules: list[DenyRule] = field(default_factory=list)
+    money_limits: MoneyLimits | None = None
+    profiles: dict[str, ProfileAdditions] = field(default_factory=dict)
+    rule_ids: set[str] = field(default_factory=set)
+    """The ids taken by the tenant's rules, the bundle's and the profiles'."""
+    profile_rules: dict[str, tuple[str, list[tuple[Rule, float, float]]]] = field(
+        default_factory=dict
+    )
+    """For each profile with rules: where it is written, and its valid rules."""
 
     def err(self, code: ErrorCode, path: str, message: str) -> None:
         self.errors.append(PolicyError(code=code, path=path, message=message))
@@ -304,9 +454,13 @@ class _Run:
         self._apply_overrides(bundle, platform)
         tenant_rules = self._check_tenant_rules(bundle, default_block, default_escalate)
         self._check_deterministic(bundle.deterministic)
+        self.money_limits = self._check_run_limits(bundle.run_limits, "$.run_limits")
+        self._check_agent_profiles(
+            bundle.agent_profiles, bundle.run_limits, default_block, default_escalate
+        )
         self._check_escalation(bundle.escalation)
         audit = self._check_audit(bundle, packs)
-        guard_points = self._assemble(bundle, platform, tenant_rules)
+        guard_points, profile_points = self._assemble(bundle, platform, tenant_rules)
 
         if not self.errors and floor is not None and audit is not None:
             self.result = CompiledPolicy(
@@ -321,8 +475,13 @@ class _Run:
                 deterministic=bundle.deterministic,
                 escalation=bundle.escalation,
                 audit=audit,
+                run_limits=bundle.run_limits,
+                agent_profiles=bundle.agent_profiles,
+                profile_guard_points=profile_points or None,
             )
             self.result._deny_rules = tuple(self.deny_rules)
+            self.result._money_limits = self.money_limits
+            self.result._profiles = dict(self.profiles)
         return self
 
     # ------------------------------------------------------------------ extends (C1.4, C1.5)
@@ -653,22 +812,28 @@ class _Run:
     def _check_tenant_rules(
         self, bundle: Bundle, default_block: float, default_escalate: float
     ) -> list[tuple[Rule, float, float]]:
-        seen: set[str] = set()
+        return self._check_rules(bundle.rules, "$.rules", default_block, default_escalate)
+
+    def _check_rules(
+        self, rules: Sequence[Rule], at: str, default_block: float, default_escalate: float
+    ) -> list[tuple[Rule, float, float]]:
+        """Tenant rules written at ``at``: the bundle's, or a profile's (M8-06). An id is
+        taken once in the whole bundle."""
         valid: list[tuple[Rule, float, float]] = []
-        for i, rule in enumerate(bundle.rules):
-            path = f"$.rules[{i}]"
+        for i, rule in enumerate(rules):
+            path = f"{at}[{i}]"
             ok = True
             if not RULE_ID_PATTERN.fullmatch(rule.id):
                 self.err(
                     ErrorCode.RULE_ID_INVALID, f"{path}.id", "rule id must match [a-z0-9_]{1,40}"
                 )
                 ok = False
-            elif rule.id in seen:
+            elif rule.id in self.rule_ids:
                 self.err(
                     ErrorCode.RULE_ID_DUPLICATE, f"{path}.id", f"duplicate rule id {rule.id!r}"
                 )
                 ok = False
-            seen.add(rule.id)
+            self.rule_ids.add(rule.id)
 
             if not rule.guard_points:
                 self.err(
@@ -822,6 +987,339 @@ class _Run:
                     )
                 )
 
+    # ------------------------------------------------------------------ money limits (M6-04)
+
+    def _check_run_limits(self, limits: RunLimits | None, at: str) -> MoneyLimits | None:
+        """Validated and compiled once, here, so nothing is read from the document on the
+        check path. ``at``: where they are, the bundle's or a profile's."""
+        if limits is None:
+            return None
+        history = (
+            limits.total_per_run,
+            limits.money_calls,
+            limits.payees,
+            limits.held_step,
+            limits.payee_not_named_by_user,
+            limits.total_per_user,
+            limits.money_calls_per_user,
+        )
+        needs_run = any(limit is not None for limit in history)
+        if limits.amount_per_call is None and limits.payee_change is None and not needs_run:
+            self.err(ErrorCode.RUN_LIMITS_EMPTY, at, "sets no limit; leave it out")
+            return None
+        # asked of a new version only, as the tier's requirements are: a published one must
+        # still load, and its money calls are then held (run__state)
+        if needs_run and self.enforce_tier and not self.settings.run_state_declared:
+            self.err(
+                ErrorCode.RUN_LIMITS_NO_RUN_STORE,
+                at,
+                "this deployment keeps no run state: leave out the limits that judge a run, or "
+                "have it declare run_limits.store and serving_copies",
+            )
+        per_call = change = total = after = None
+        found, found_total = limits.amount_per_call, limits.total_per_run
+        if found is not None:
+            read = self._currency_limit(found, f"{at}.amount_per_call")
+            per_call = None if read is None else AmountPerCall(*read)
+        if found_total is not None:
+            read = self._currency_limit(found_total, f"{at}.total_per_run")
+            total = None if read is None else RunTotal(*read)
+        money_calls = self._count_limit(limits.money_calls, f"{at}.money_calls")
+        payees = self._count_limit(limits.payees, f"{at}.payees")
+        if (found_held := limits.held_step) is not None:
+            path = f"{at}.held_step"
+            enforce = self._limit_mode(found_held.mode, f"{path}.mode")
+            action = self._limit_action(found_held.action, f"{path}.action")
+            if enforce is not None and action is not None:
+                after = HeldStep(enforce, action)
+        unnamed = None
+        if (found_unnamed := limits.payee_not_named_by_user) is not None:
+            path = f"{at}.payee_not_named_by_user"
+            enforce = self._limit_mode(found_unnamed.mode, f"{path}.mode")
+            action = self._limit_action(found_unnamed.action, f"{path}.action")
+            if enforce is not None and action is not None:
+                unnamed = PayeeNotNamed(enforce, action)
+        per_user_total = per_user_calls = max_users = None
+        if (found_user := limits.total_per_user) is not None:
+            read = self._currency_limit(found_user, f"{at}.total_per_user")
+            window = self._window_hours(found_user.window_hours, f"{at}.total_per_user")
+            if read is not None and window is not None:
+                per_user_total = UserTotal(read[0], window, read[1], read[2])
+        if (found_calls := limits.money_calls_per_user) is not None:
+            path = f"{at}.money_calls_per_user"
+            counted = self._count_limit(found_calls, path, MAX_USER_COUNT_LINE)
+            window = self._window_hours(found_calls.window_hours, path)
+            if counted is not None and window is not None:
+                per_user_calls = UserCount(
+                    counted.enforce, window, counted.escalate_above, counted.block_above
+                )
+        if (found_users := limits.max_users_per_tenant) is not None:
+            path = f"{at}.max_users_per_tenant"
+            if at != "$.run_limits":
+                self.err(
+                    ErrorCode.RUN_LIMIT_USERS_INVALID,
+                    path,
+                    "the tenant's run_limits sets it: a profile's can't",
+                )
+            elif limits.total_per_user is None and limits.money_calls_per_user is None:
+                self.err(
+                    ErrorCode.RUN_LIMIT_USERS_INVALID,
+                    path,
+                    "only with a limit for each end user; leave it out",
+                )
+            elif not 1 <= found_users <= MAX_USERS_PER_TENANT:
+                self.err(
+                    ErrorCode.RUN_LIMIT_USERS_INVALID,
+                    path,
+                    f"a whole number from 1 to {MAX_USERS_PER_TENANT}",
+                )
+            else:
+                max_users = found_users
+        missing = DeterministicAction.BLOCK
+        if limits.on_missing_run is not None:
+            path = f"{at}.on_missing_run"
+            if not needs_run:
+                self.err(
+                    ErrorCode.RUN_LIMIT_ACTION_INVALID,
+                    path,
+                    "only with a limit that judges a run; leave it out",
+                )
+            missing = self._limit_action(limits.on_missing_run, path) or missing
+        if (found_change := limits.payee_change) is not None:
+            path = f"{at}.payee_change"
+            enforce = self._limit_mode(found_change.mode, f"{path}.mode")
+            action = self._limit_action(found_change.action, f"{path}.action")
+            if enforce is not None and action is not None:
+                change = PayeeChange(enforce, action)
+        return MoneyLimits(
+            per_call,
+            change,
+            total,
+            money_calls,
+            payees,
+            after,
+            missing,
+            payee_not_named=unnamed,
+            total_per_user=per_user_total,
+            money_calls_per_user=per_user_calls,
+            max_users=max_users,
+        )
+
+    # ------------------------------------------------------------------ agent profiles (M8-06)
+
+    def _check_agent_profiles(
+        self,
+        section: AgentProfiles | None,
+        tenant_limits: RunLimits | None,
+        default_block: float,
+        default_escalate: float,
+    ) -> None:
+        if section is None:
+            return
+        root = "agent_profiles"
+        if not section.profiles:
+            self.err(
+                ErrorCode.AGENT_PROFILES_EMPTY, f"$.{root}.profiles", "no profile; leave it out"
+            )
+        for member, found, most in (
+            ("profiles", section.profiles, MAX_AGENT_PROFILES),
+            ("agents", section.agents, MAX_PROFILE_ASSIGNMENTS),
+        ):
+            if len(found) > most:
+                self.err(ErrorCode.AGENT_PROFILES_TOO_MANY, f"$.{root}.{member}", f"at most {most}")
+        for name, profile in section.profiles.items():
+            at = json_path((root, "profiles", name))
+            if not PROFILE_NAME_PATTERN.fullmatch(name) or name in RESERVED_PROFILE_NAMES:
+                self.err(
+                    ErrorCode.AGENT_PROFILE_NAME_INVALID,
+                    at,
+                    "a name matches [a-z][a-z0-9_]{0,63} and isn't "
+                    + " or ".join(RESERVED_PROFILE_NAMES),
+                )
+            self._check_profile_tools(profile.tools, f"{at}.tools")
+            added = self._check_run_limits(profile.run_limits, f"{at}.run_limits")
+            granted, replaced = self._check_loosens(profile, tenant_limits, f"{at}.loosens")
+            self.profiles[name] = ProfileAdditions(
+                None if profile.tools is None else tuple(profile.tools), added, granted, replaced
+            )
+            if profile.rules:
+                found = self._check_rules(
+                    profile.rules, f"{at}.rules", default_block, default_escalate
+                )
+                self.profile_rules[name] = (at, found)
+        for agent, name in section.agents.items():
+            at = json_path((root, "agents", agent))
+            if not is_valid_agent_id(agent):
+                self.err(ErrorCode.AGENT_PROFILE_AGENT_INVALID, at, "not an agent id")
+            if name not in section.profiles:
+                self.err(ErrorCode.AGENT_PROFILE_UNKNOWN, at, f"no profile {name!r}")
+        unlisted = section.unlisted_agents
+        if unlisted not in section.profiles and unlisted not in RESERVED_PROFILE_NAMES:
+            self.err(
+                ErrorCode.AGENT_PROFILES_UNLISTED_INVALID,
+                f"$.{root}.unlisted_agents",
+                f"{', '.join(RESERVED_PROFILE_NAMES)} or a profile's name",
+            )
+        elif (found := section.profiles.get(unlisted)) is not None and found.loosens is not None:
+            # a new agent needs one administrator, even where publishing needs two
+            self.err(
+                ErrorCode.AGENT_PROFILES_UNLISTED_INVALID,
+                f"$.{root}.unlisted_agents",
+                f"profile {unlisted!r} loosens, so only an agent listed in agents may have it",
+            )
+
+    def _check_profile_tools(self, tools: list[str] | None, at: str) -> None:
+        for j, tool in enumerate(tools or ()):
+            if not self.compiler.tools.has_tool(tool):
+                self.err(
+                    ErrorCode.TOOL_NOT_REGISTERED,
+                    f"{at}[{j}]",
+                    f"tool {tool!r} is not in the tenant's tool registry",
+                )
+
+    def _check_loosens(
+        self, profile: AgentProfile, tenant: RunLimits | None, at: str
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, Any], ...]]:
+        """The tools a profile's ``loosens`` grants and the tenant's limits it replaces. A
+        ``loosens`` that would loosen nothing is refused, so that a profile that has one is a
+        profile that loosens."""
+        found = profile.loosens
+        if found is None:
+            return (), ()
+        if found.tools is None and found.run_limits is None:
+            self.err(ErrorCode.AGENT_PROFILE_LOOSENS_EMPTY, at, "loosens nothing; leave it out")
+        if found.tools is not None and not found.tools:
+            self.err(ErrorCode.AGENT_PROFILE_LOOSENS_EMPTY, f"{at}.tools", "no tool; leave it out")
+        self._check_profile_tools(found.tools, f"{at}.tools")
+        granted = tuple(dict.fromkeys(found.tools or ()))
+        if found.run_limits is None:
+            return granted, ()
+        written = {
+            name: limit
+            for name in type(found.run_limits).model_fields
+            if (limit := getattr(found.run_limits, name)) is not None
+        }
+        for name in written:
+            path = f"{at}.run_limits.{name}"
+            if profile.run_limits is not None and getattr(profile.run_limits, name) is not None:
+                self.err(
+                    ErrorCode.AGENT_PROFILE_LIMIT_TWICE,
+                    path,
+                    "also in the profile's run_limits: a limit is added there or replaced here",
+                )
+            if tenant is None or getattr(tenant, name) is None:
+                self.err(
+                    ErrorCode.AGENT_PROFILE_NOTHING_TO_REPLACE,
+                    path,
+                    "the tenant's run_limits has no such limit to replace; one only these agents "
+                    "have goes in the profile's run_limits",
+                )
+        compiled = self._check_run_limits(RunLimits(**written), f"{at}.run_limits")
+        if compiled is None:
+            return granted, ()
+        return granted, tuple((name, getattr(compiled, name)) for name in written)
+
+    def _window_hours(self, found: int | None, path: str) -> int | None:
+        hours = DEFAULT_WINDOW_HOURS if found is None else found
+        if not MIN_WINDOW_HOURS <= hours <= MAX_WINDOW_HOURS:
+            self.err(
+                ErrorCode.RUN_LIMIT_WINDOW_INVALID,
+                f"{path}.window_hours",
+                f"a whole number of hours from {MIN_WINDOW_HOURS} to {MAX_WINDOW_HOURS}",
+            )
+            return None
+        return hours
+
+    def _currency_limit(
+        self, found: AmountPerCallLimit | TotalPerRunLimit | UserTotalLimit, path: str
+    ) -> tuple[bool, dict[str, tuple[Decimal | None, Decimal | None]], DeterministicAction] | None:
+        enforce = self._limit_mode(found.mode, f"{path}.mode")
+        unlisted = self._limit_action(found.unlisted_currency, f"{path}.unlisted_currency")
+        if not 1 <= len(found.currencies) <= MAX_LIMIT_CURRENCIES:
+            self.err(
+                ErrorCode.RUN_LIMIT_CURRENCY_INVALID,
+                f"{path}.currencies",
+                f"from 1 to {MAX_LIMIT_CURRENCIES} currencies",
+            )
+        lines = {}
+        for currency, bound in sorted(found.currencies.items()):
+            at = f"{path}.currencies.{currency}"
+            if not CURRENCY_PATTERN.fullmatch(currency):
+                self.err(ErrorCode.RUN_LIMIT_CURRENCY_INVALID, at, "three capital letters")
+            lines[currency] = self._amount_lines(bound, at)
+        if enforce is None or unlisted is None:
+            return None
+        return enforce, lines, unlisted
+
+    def _count_limit(
+        self,
+        found: RunCountLimit | UserCountLimit | None,
+        path: str,
+        most: int = MAX_RUN_COUNT_LINE,
+    ) -> RunCount | None:
+        if found is None:
+            return None
+        enforce = self._limit_mode(found.mode, f"{path}.mode")
+        escalate_above, block_above = found.escalate_above, found.block_above
+        for name, value in (("escalate_above", escalate_above), ("block_above", block_above)):
+            if value is not None and not 1 <= value <= most:
+                self.err(
+                    ErrorCode.RUN_LIMIT_COUNT_INVALID,
+                    f"{path}.{name}",
+                    f"a whole number from 1 to {most}",
+                )
+        if escalate_above is None and block_above is None:
+            self.err(
+                ErrorCode.RUN_LIMIT_COUNT_INVALID, path, "set escalate_above, block_above or both"
+            )
+        elif (
+            escalate_above is not None and block_above is not None and escalate_above >= block_above
+        ):
+            self.err(ErrorCode.RUN_LIMIT_COUNT_INVALID, path, "escalate_above is under block_above")
+        if enforce is None:
+            return None
+        return RunCount(enforce, escalate_above, block_above)
+
+    def _limit_mode(self, mode: str, path: str) -> bool | None:
+        if mode not in RUN_LIMIT_MODES:
+            self.err(ErrorCode.RUN_LIMIT_MODE_INVALID, path, "log or enforce")
+            return None
+        return mode == "enforce"
+
+    def _limit_action(self, action: str, path: str) -> DeterministicAction | None:
+        if action not in RUN_LIMIT_ACTIONS:
+            self.err(ErrorCode.RUN_LIMIT_ACTION_INVALID, path, "escalate or block")
+            return None
+        return DeterministicAction(action)
+
+    def _amount_lines(self, bound: AmountLines, path: str) -> tuple[Decimal | None, Decimal | None]:
+        values: list[Decimal | None] = []
+        for name in ("escalate_above", "block_above"):
+            raw = getattr(bound, name)
+            value = None if raw is None else decimal_of(raw)
+            if raw is not None and (value is None or not valid_amount(value)):
+                self.err(
+                    ErrorCode.RUN_LIMIT_AMOUNT_INVALID,
+                    f"{path}.{name}",
+                    f"a number over 0, at most {MAX_AMOUNT:f}, with at most "
+                    f"{MAX_DECIMAL_PLACES} decimal places",
+                )
+            values.append(value)
+        escalate_above, block_above = values
+        if bound.escalate_above is None and bound.block_above is None:
+            self.err(
+                ErrorCode.RUN_LIMIT_AMOUNT_INVALID,
+                path,
+                "set escalate_above, block_above or both",
+            )
+        elif (
+            escalate_above is not None and block_above is not None and escalate_above >= block_above
+        ):
+            self.err(
+                ErrorCode.RUN_LIMIT_AMOUNT_INVALID, path, "escalate_above is under block_above"
+            )
+        return escalate_above, block_above
+
     def _compile_deny_pattern(self, regex: str, path: str) -> CompiledRegex | None:
         """AC-C1.10, PF-11: the pattern compiles under RE2, is within the size limit and can't
         match the empty string (which would match everywhere). Compiled here, once."""
@@ -949,7 +1447,9 @@ class _Run:
         bundle: Bundle,
         platform: dict[str, _PlatformRule],
         tenant_rules: list[tuple[Rule, float, float]],
-    ) -> dict[str, CompiledGuardPoint]:
+    ) -> tuple[dict[str, CompiledGuardPoint], dict[str, dict[str, CompiledGuardPoint]]]:
+        """Each guard point's question set, and for each agent profile with rules there, the
+        set **with its rules beside the others** (M8-06). Each is held to the same budgets."""
         s = self.settings
         default_fail = (
             bundle.defaults.fail_mode if bundle.defaults.fail_mode in FAIL_MODES else None
@@ -957,9 +1457,16 @@ class _Run:
         tenant_paths: dict[str, str] = {}
         for i, rule in enumerate(bundle.rules):
             tenant_paths.setdefault(f"t__{rule.id}", f"$.rules[{i}]")
+        for name, written in (
+            bundle.agent_profiles.profiles if bundle.agent_profiles else {}
+        ).items():
+            at = json_path(("agent_profiles", "profiles", name))
+            for i, rule in enumerate(written.rules or ()):
+                tenant_paths.setdefault(f"t__{rule.id}", f"{at}.rules[{i}]")
         sized: set[str] = set()  # keys whose own size was checked (AC-C1.8(b))
         capped_keys, capped_texts = _capped_platform_rules(platform)
         out: dict[str, CompiledGuardPoint] = {}
+        profile_out: dict[str, dict[str, CompiledGuardPoint]] = {}
         for gp in GUARD_POINTS:
             cfg = bundle.guard_points.get(gp, GuardPointConfig())
             path = f"$.guard_points.{gp}"
@@ -970,6 +1477,34 @@ class _Run:
                 s.default_chunk_tokens if gp == "tool_result" else s.default_max_content_tokens
             )
             max_content = content if content is not None else default_content
+
+            def tenant_entries(
+                rules: list[tuple[Rule, float, float]],
+                profile: str | None,
+                gp: str = gp,
+                fail_mode: str = fail_mode,
+            ) -> list[tuple[CompiledRule, Question]]:
+                return [
+                    (
+                        CompiledRule(
+                            key=f"t__{rule.id}",
+                            layer="tenant",
+                            source="tenant",
+                            question_type="noul",
+                            block_at=block,
+                            escalate_at=escalate,
+                            mode=rule.mode,
+                            severity=rule.severity,
+                            fail_mode=fail_mode,
+                            provisional=False,
+                            max_action=_inherited_cap(rule, capped_keys, capped_texts),
+                            profile=profile,
+                        ),
+                        _tenant_question(rule),
+                    )
+                    for rule, block, escalate in rules
+                    if gp in rule.guard_points
+                ]
 
             entries: list[tuple[CompiledRule, Question]] = []
             if cfg.enabled:
@@ -997,86 +1532,95 @@ class _Run:
                                 pr.rule.question,
                             )
                         )
-                for rule, block, escalate in tenant_rules:
-                    if gp in rule.guard_points:
-                        entries.append(
-                            (
-                                CompiledRule(
-                                    key=f"t__{rule.id}",
-                                    layer="tenant",
-                                    source="tenant",
-                                    question_type="noul",
-                                    block_at=block,
-                                    escalate_at=escalate,
-                                    mode=rule.mode,
-                                    severity=rule.severity,
-                                    fail_mode=fail_mode,
-                                    provisional=False,
-                                    max_action=_inherited_cap(rule, capped_keys, capped_texts),
-                                ),
-                                _tenant_question(rule),
-                            )
-                        )
-            entries.sort(key=lambda e: (_LAYER_RANK[e[0].layer], e[0].key))
+                entries += tenant_entries(tenant_rules, None)
 
-            questions: dict[str, Question] = {}
-            rules: dict[str, CompiledRule] = {}
-            for meta, question in entries:
-                if meta.key in questions:  # AC-C2: unique within the guard point
-                    self.err(ErrorCode.KEY_DUPLICATE, path, f"key {meta.key!r} appears twice")
-                    continue
-                questions[meta.key] = question
-                rules[meta.key] = meta
+            def point(
+                found: list[tuple[CompiledRule, Question]],
+                path: str,
+                gp: str = gp,
+                cfg: GuardPointConfig = cfg,
+                max_content: int = max_content,
+            ) -> CompiledGuardPoint:
+                return self._guard_point(gp, cfg, path, found, max_content, tenant_paths, sized)
 
-            for key, question in questions.items():
-                if key not in sized:
-                    sized.add(key)
-                    meta = rules[key]
-                    where = tenant_paths.get(key, path) if meta.layer == "tenant" else None
-                    self._check_question_size(key, question, where or f"$.extends[{meta.source}]")
-            self._check_question_budget(gp, path, rules)
-            question_tokens = estimate_question_tokens(questions)
-            content_tokens = question_text = 0
-            if questions:
-                content_tokens = content_api_tokens(max_content + s.render_overhead_tokens)
-                if content_tokens > s.token_budget:
-                    self.err(
-                        ErrorCode.GP_TOKEN_BUDGET,
-                        path,
-                        f"content bound: estimated API tokens {content_tokens} = "
-                        f"{API_TOKENS_TEXT_PERCENT / 100:.2f} x (max content {max_content} + "
-                        f"render overhead {s.render_overhead_tokens}) + {API_TOKENS_PER_CALL}; "
-                        f"limit is {s.token_budget}",
-                    )
-                question_text = question_api_tokens(question_tokens, len(questions))
-                budget = s.question_budgets.for_guard_point(gp)
-                limit = s.question_text_tokens_per_budgeted_question * budget
-                if question_text > limit:
-                    self.err(
-                        ErrorCode.GP_QUESTION_TEXT_BUDGET,
-                        path,
-                        f"question text: estimated API tokens {question_text} = questions "
-                        f"{question_tokens} + {API_TOKENS_PER_QUESTION} x {len(questions)} "
-                        f"questions; limit is {limit} "
-                        f"({s.question_text_tokens_per_budgeted_question} x question budget "
-                        f"{budget})",
-                    )
+            out[gp] = point(entries, path)
+            if not cfg.enabled:
+                continue
+            for name, (at, rules) in self.profile_rules.items():
+                if added := tenant_entries(rules, name):
+                    profile_out.setdefault(name, {})[gp] = point(entries + added, f"{at}.rules")
+        return out, profile_out
 
-            out[gp] = CompiledGuardPoint(
-                name=gp,
-                enabled=cfg.enabled,
-                questions=questions,
-                rules=rules,
-                max_content_tokens=max_content,
-                question_tokens=question_tokens,
-                api_tokens=content_tokens + question_text,
-                content_api_tokens=content_tokens,
-                question_api_tokens=question_text,
-                tool_allowlist=tuple(cfg.tool_allowlist)
-                if cfg.tool_allowlist is not None
-                else None,
-            )
-        return out
+    def _guard_point(
+        self,
+        gp: str,
+        cfg: GuardPointConfig,
+        path: str,
+        entries: list[tuple[CompiledRule, Question]],
+        max_content: int,
+        tenant_paths: Mapping[str, str],
+        sized: set[str],
+    ) -> CompiledGuardPoint:
+        """One compiled question set at ``gp``, held to the budgets. ``path``: where an error
+        about the whole set is reported."""
+        s = self.settings
+        # a profile's own set is reported at its rules, so the message names the guard point
+        which = "" if path.startswith("$.guard_points.") else f"at {gp}, with the profile's rules: "
+        questions: dict[str, Question] = {}
+        rules: dict[str, CompiledRule] = {}
+        for meta, question in sorted(entries, key=lambda e: (_LAYER_RANK[e[0].layer], e[0].key)):
+            if meta.key in questions:  # AC-C2: unique within the guard point
+                self.err(ErrorCode.KEY_DUPLICATE, path, f"key {meta.key!r} appears twice")
+                continue
+            questions[meta.key] = question
+            rules[meta.key] = meta
+
+        for key, question in questions.items():
+            if key not in sized:
+                sized.add(key)
+                meta = rules[key]
+                where = tenant_paths.get(key, path) if meta.layer == "tenant" else None
+                self._check_question_size(key, question, where or f"$.extends[{meta.source}]")
+        self._check_question_budget(gp, path, rules)
+        question_tokens = estimate_question_tokens(questions)
+        content_tokens = question_text = 0
+        if questions:
+            content_tokens = content_api_tokens(max_content + s.render_overhead_tokens)
+            if content_tokens > s.token_budget:
+                self.err(
+                    ErrorCode.GP_TOKEN_BUDGET,
+                    path,
+                    f"{which}content bound: estimated API tokens {content_tokens} = "
+                    f"{API_TOKENS_TEXT_PERCENT / 100:.2f} x (max content {max_content} + "
+                    f"render overhead {s.render_overhead_tokens}) + {API_TOKENS_PER_CALL}; "
+                    f"limit is {s.token_budget}",
+                )
+            question_text = question_api_tokens(question_tokens, len(questions))
+            budget = s.question_budgets.for_guard_point(gp)
+            limit = s.question_text_tokens_per_budgeted_question * budget
+            if question_text > limit:
+                self.err(
+                    ErrorCode.GP_QUESTION_TEXT_BUDGET,
+                    path,
+                    f"{which}question text: estimated API tokens {question_text} = questions "
+                    f"{question_tokens} + {API_TOKENS_PER_QUESTION} x {len(questions)} "
+                    f"questions; limit is {limit} "
+                    f"({s.question_text_tokens_per_budgeted_question} x question budget "
+                    f"{budget})",
+                )
+
+        return CompiledGuardPoint(
+            name=gp,
+            enabled=cfg.enabled,
+            questions=questions,
+            rules=rules,
+            max_content_tokens=max_content,
+            question_tokens=question_tokens,
+            api_tokens=content_tokens + question_text,
+            content_api_tokens=content_tokens,
+            question_api_tokens=question_text,
+            tool_allowlist=tuple(cfg.tool_allowlist) if cfg.tool_allowlist is not None else None,
+        )
 
     def _check_question_size(self, key: str, question: Question, path: str) -> None:
         """AC-C1.8(b) / R6.7: one compiled question, as sent (its ``{key: question}`` wire

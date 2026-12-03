@@ -150,10 +150,11 @@ def test_detects_planted_import_in_gateway(tmp_path, planted):
 
 # AC-P1 for M1-01: the policy compiler is a pure library. Beyond the boundary above, it may
 # import only these modules, so no storage, HTTP, filesystem or process module can creep in.
+# ``decimal`` is pure arithmetic: money limits compare amounts exactly, never as floats.
 POLICY_ALLOWED = frozenset(
     {
-        "__future__", "collections", "dataclasses", "enum", "hashlib", "json", "math", "re",
-        "typing", "pydantic", "guardrail_engine",
+        "__future__", "collections", "dataclasses", "decimal", "enum", "hashlib", "json", "math",
+        "re", "typing", "pydantic", "guardrail_engine",
     }
 )  # fmt: skip
 
@@ -257,8 +258,13 @@ def test_ac_p1_detects_io_import_in_policy(tmp_path, planted):
 
 # M1-02: the policy store. The Postgres driver is imported in exactly one module, the port
 # and the in-memory store import no driver, and the policy compiler imports no storage module.
+# M7-10 step 5: the shared store's client is likewise imported in its one adapter.
 DRIVERS = frozenset({"asyncpg", "psycopg", "psycopg2", "sqlalchemy", "sqlite3", "redis"})
 DRIVER_MODULE = Path("store/adapters/postgres.py")
+SHARED_STORE_MODULE = Path("shared/adapters/redis_store.py")
+DRIVER_HOMES = {"redis": SHARED_STORE_MODULE}
+"""Where a driver other than a database's may be imported; every other one only in
+:data:`DRIVER_MODULE`."""
 STORAGE_PACKAGES = ("guardrail_engine.store",)
 
 
@@ -266,8 +272,8 @@ def driver_import_violations(root: Path) -> list[str]:
     return [
         f"{path.relative_to(root)}: {name!r}"
         for path in sorted(root.rglob("*.py"))
-        if path.relative_to(root) != DRIVER_MODULE
         for name in sorted(top_level_imports(path.read_text()) & DRIVERS)
+        if path.relative_to(root) != DRIVER_HOMES.get(name, DRIVER_MODULE)
     ]
 
 
@@ -297,6 +303,26 @@ def test_m1_02_database_driver_is_imported_only_by_the_postgres_store_module():
     assert (SRC / DRIVER_MODULE).is_file()
     assert "asyncpg" in top_level_imports((SRC / DRIVER_MODULE).read_text())
     assert driver_import_violations(SRC) == []
+
+
+def test_m7_10_the_shared_store_client_is_imported_only_by_its_adapter():
+    assert "redis" in top_level_imports((SRC / SHARED_STORE_MODULE).read_text())
+    assert driver_import_violations(SRC) == []
+
+
+@pytest.mark.parametrize(
+    ("where", "planted"),
+    [
+        ("shared/rate.py", "import redis\n"),
+        ("store/adapters/postgres.py", "import redis\n"),
+        ("shared/adapters/redis_store.py", "import asyncpg\n"),
+    ],
+)
+def test_m7_10_detects_a_driver_outside_its_module(tmp_path, where, planted):
+    pkg = tmp_path / "guardrail_engine"
+    (pkg / where).parent.mkdir(parents=True)
+    (pkg / where).write_text(planted)
+    assert len(driver_import_violations(pkg)) == 1
 
 
 def test_m1_02_store_port_and_in_memory_store_import_no_driver():
@@ -353,12 +379,13 @@ def test_m1_02_detects_storage_import_in_policy(tmp_path, planted):
 # M1-05: the Guard Service reaches the model only through the gateway and the port, and the
 # policy store only through its port. Beyond the boundary above it may import only these
 # modules, and nothing from an ``adapters`` subpackage: no vendor SDK, HTTP library, database
-# driver or adapter, even indirectly.
+# driver or adapter, even indirectly. ``decimal`` is pure arithmetic, for exact money amounts.
 GUARD_ALLOWED = frozenset(
     {
         "__future__", "asyncio", "base64", "binascii", "collections", "dataclasses",
-        "datetime", "enum", "hashlib", "hmac", "json", "logging", "math", "re", "secrets",
-        "time", "types", "typing", "unicodedata", "uuid", "pydantic", "guardrail_engine",
+        "datetime", "decimal", "enum", "hashlib", "hmac", "json", "logging", "math", "re",
+        "secrets", "time", "types", "typing", "unicodedata", "uuid", "pydantic",
+        "guardrail_engine",
     }
 )  # fmt: skip
 

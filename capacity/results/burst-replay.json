@@ -1,0 +1,157 @@
+{
+ "rates_turns_per_minute": [
+  7.38693,
+  14.7739,
+  22.1608,
+  29.5477
+ ],
+ "latency_seeds": [
+  309,
+  1,
+  2
+ ],
+ "arithmetic": {
+  "5": {
+   "capacity_tokens": 52308,
+   "refill_tokens_per_s": 10462,
+   "sustained_tokens_per_minute": 627692
+  },
+  "10": {
+   "capacity_tokens": 97143,
+   "refill_tokens_per_s": 9714,
+   "sustained_tokens_per_minute": 582857
+  },
+  "15": {
+   "capacity_tokens": 136000,
+   "refill_tokens_per_s": 9067,
+   "sustained_tokens_per_minute": 544000
+  },
+  "30": {
+   "capacity_tokens": 226667,
+   "refill_tokens_per_s": 7556,
+   "sustained_tokens_per_minute": 453333
+  }
+ },
+ "runs": [
+  {
+   "burst_capacity_s": 5.0,
+   "reservation": "estimate",
+   "checks": 4607,
+   "calls": 4851.333333333333,
+   "token_rate": 50.666666666666664,
+   "admission_wait": 5.333333333333333,
+   "blocked": 56,
+   "chunked": 170,
+   "chunked_blocked": 25,
+   "part_sent_blocked": 6.666666666666667,
+   "wasted_calls": 7.666666666666667,
+   "blocked_share": 0.012155415671803777,
+   "top_step_blocked_share": 0.02418745275888133
+  },
+  {
+   "burst_capacity_s": 10.0,
+   "reservation": "estimate",
+   "checks": 4607,
+   "calls": 4879.666666666667,
+   "token_rate": 33.333333333333336,
+   "admission_wait": 3.3333333333333335,
+   "blocked": 36.666666666666664,
+   "chunked": 170,
+   "chunked_blocked": 19,
+   "part_sent_blocked": 4.333333333333333,
+   "wasted_calls": 5.333333333333333,
+   "blocked_share": 0.007958903118442948,
+   "top_step_blocked_share": 0.01870748299319728
+  },
+  {
+   "burst_capacity_s": 15.0,
+   "reservation": "estimate",
+   "checks": 4607,
+   "calls": 4877.666666666667,
+   "token_rate": 33.333333333333336,
+   "admission_wait": 5.666666666666667,
+   "blocked": 39,
+   "chunked": 170,
+   "chunked_blocked": 19.333333333333332,
+   "part_sent_blocked": 5.666666666666667,
+   "wasted_calls": 6,
+   "blocked_share": 0.008465378771434773,
+   "top_step_blocked_share": 0.020219198790627363
+  },
+  {
+   "burst_capacity_s": 30.0,
+   "reservation": "estimate",
+   "checks": 4607,
+   "calls": 4823.333333333333,
+   "token_rate": 66.66666666666667,
+   "admission_wait": 4.333333333333333,
+   "blocked": 71,
+   "chunked": 170,
+   "chunked_blocked": 30.666666666666668,
+   "part_sent_blocked": 6,
+   "wasted_calls": 6,
+   "blocked_share": 0.015411330583894075,
+   "top_step_blocked_share": 0.03741496598639456
+  },
+  {
+   "burst_capacity_s": 5.0,
+   "reservation": "counted",
+   "checks": 4607,
+   "calls": 4870.333333333333,
+   "token_rate": 45,
+   "admission_wait": 6.666666666666667,
+   "blocked": 51.666666666666664,
+   "chunked": 170,
+   "chunked_blocked": 15.333333333333334,
+   "part_sent_blocked": 3.3333333333333335,
+   "wasted_calls": 4,
+   "blocked_share": 0.011214818030533246,
+   "top_step_blocked_share": 0.026455026455026457
+  },
+  {
+   "burst_capacity_s": 10.0,
+   "reservation": "counted",
+   "checks": 4607,
+   "calls": 4890,
+   "token_rate": 31.333333333333332,
+   "admission_wait": 6.666666666666667,
+   "blocked": 38,
+   "chunked": 170,
+   "chunked_blocked": 12.333333333333334,
+   "part_sent_blocked": 3,
+   "wasted_calls": 3.3333333333333335,
+   "blocked_share": 0.00824831777729542,
+   "top_step_blocked_share": 0.0200302343159486
+  },
+  {
+   "burst_capacity_s": 15.0,
+   "reservation": "counted",
+   "checks": 4607,
+   "calls": 4884,
+   "token_rate": 36.666666666666664,
+   "admission_wait": 5,
+   "blocked": 41.666666666666664,
+   "chunked": 170,
+   "chunked_blocked": 13.333333333333334,
+   "part_sent_blocked": 2.3333333333333335,
+   "wasted_calls": 2.6666666666666665,
+   "blocked_share": 0.009044208089139714,
+   "top_step_blocked_share": 0.021541950113378686
+  },
+  {
+   "burst_capacity_s": 30.0,
+   "reservation": "counted",
+   "checks": 4607,
+   "calls": 4812.333333333333,
+   "token_rate": 87.66666666666667,
+   "admission_wait": 7.666666666666667,
+   "blocked": 95.33333333333333,
+   "chunked": 170,
+   "chunked_blocked": 26.333333333333332,
+   "part_sent_blocked": 6.333333333333333,
+   "wasted_calls": 10,
+   "blocked_share": 0.020693148107951666,
+   "top_step_blocked_share": 0.04856386999244142
+  }
+ ]
+}

@@ -50,16 +50,48 @@ from guardrail_engine.policy.json_document import (
     load_canonical,
     parse_json_text,
     select_reader,
+    wide_limit_numbers,
 )
 from guardrail_engine.policy.schema import Bundle
 
+_SINCE_V2 = ("run_limits",)
+_SINCE_V3 = ("agent_profiles",)
+
+
+def _refuse_later(document: Mapping[str, Any], members: tuple[str, ...]) -> None:
+    """A member a later version added is refused, as it was before it existed."""
+    if later := [name for name in members if name in document]:
+        raise ValidationError.from_exception_data(
+            "Bundle",
+            [{"type": "extra_forbidden", "loc": (n,), "input": document[n]} for n in later],
+        )
+
 
 def _read_v1(document: Mapping[str, Any]) -> Bundle:
-    """Schema version 1: the ``Bundle`` model as it stands, with its own defaults."""
+    """Schema version 1: the ``Bundle`` model without what versions 2 and 3 added. A version 1
+    document that has one of those members is refused, and one without them has none."""
+    _refuse_later(document, _SINCE_V2 + _SINCE_V3)
     return Bundle.model_validate(document)
 
 
-_READERS: dict[int, Callable[[Mapping[str, Any]], Bundle]] = {1: _read_v1}
+def _read_v2(document: Mapping[str, Any]) -> Bundle:
+    """Schema version 2: version 1 and ``run_limits`` (M6-04), none unless the document sets
+    some."""
+    _refuse_later(document, _SINCE_V3)
+    return Bundle.model_validate(document)
+
+
+def _read_v3(document: Mapping[str, Any]) -> Bundle:
+    """Schema version 3: version 2 and ``agent_profiles`` (M8-06), none unless the document
+    has the section."""
+    return Bundle.model_validate(document)
+
+
+_READERS: dict[int, Callable[[Mapping[str, Any]], Bundle]] = {
+    1: _read_v1,
+    2: _read_v2,
+    3: _read_v3,
+}
 
 SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = tuple(sorted(_READERS))
 CURRENT_SCHEMA_VERSION: int = SUPPORTED_SCHEMA_VERSIONS[-1]
@@ -157,9 +189,12 @@ def read_bundle(
     input gets a validation error, never an exception.
     """
     if isinstance(document, str | bytes | bytearray):
-        document, text_errors = parse_json_text(document)
+        text = document
+        document, text_errors = parse_json_text(text)
         if text_errors:
             return None, text_errors
+        if wide := wide_limit_numbers(text):
+            return None, wide
     canonical, errors = canonicalize(document, what="bundle")
     if canonical is None:
         return None, errors

@@ -3,8 +3,8 @@
 The design and its reasons are in `docs/m7-10-guard-service-design.md`. This describes what
 exists: the check listener (`guardrail_engine.service`) and the SDK's remote mode
 (`connect`). Also built (steps 3, 4 and 6): the local process runner, the measurement of the
-boundary, the load test's remote mode and the runtime credentials check. Deferred until a second
-service replica exists: shared stores (design step 5).
+boundary, the load test's remote mode and the runtime credentials check. Step 5, the store that
+several copies of the service share, has [its own page](m7-10-shared-store.md).
 
 ## Using it
 
@@ -76,6 +76,15 @@ is **for the local simulation, not a deployment**:
 * uvicorn is the optional `service` extra, pinned to an exact version in `uv.lock`; a runtime that
   only checks installs no web server.
 
+## Upgrading and rolling back
+
+- **Update every copy of the guard service before anything signs a newer context**, such as the
+  `v3` that [names an agent](m8-04-mcp-http.md#the-context-v3-and-the-agent): older code refuses
+  it as `forbidden`.
+- **Before rolling a copy back, check that it has [no spill
+  file](m7-04-durable-audit.md#rolling-back).** Older code skips records it can't read and then
+  deletes the file, so they are lost.
+
 ## The runtime holds no credentials
 
 `connect()` refuses to start (`CredentialsInRuntimeError`, naming the variables, never a value) if
@@ -98,7 +107,8 @@ of the 3 s cap. `capacity/load_remote.py` runs simulated turns through both mode
 
 * `POST /v1/check`, JSON, keep-alive. The **signed tenant context goes in the `Guard-Context`
   header**; the body is `guard_point`, `content`, `conversation` (typed items), `conversation_id`,
-  `tool`, `request_id`. **The body has no tenant id**, and a body that names one is a 400: the
+  `tool`, `request_id`, and `typed_by_user` (`true`, only at `input`: the content is what the user
+  typed, [M6-04 step 4](m6-04-payee-named.md)). **The body has no tenant id**, and a body that names one is a 400: the
   tenant is only the verified context's (AC-T1).
 * The response is the **public `GuardResult`** as JSON and nothing of the verdict beyond it: no
   probabilities, thresholds or per-rule evaluations, and no free text. `200` for every verdict;
@@ -167,9 +177,9 @@ service package imports its web framework only when `create_check_app` is first 
 
 ## Residuals
 
-* Counts, caps and the breaker are per service process (design section 3); with one service
-  process that is one set for all runtime replicas. Sharing them across service replicas is
-  deferred (step 5).
+* Without a [shared store](m7-10-shared-store.md), counts, caps and the breaker are per service
+  process; with one service process that is one set for all runtime replicas. More than one copy
+  of the service needs the store.
 * No transport authentication beyond the signed context.
 * The wire adds about 2 ms at the median over loopback with no TLS and a model that answers at
   once; a deployment adds its network and a handshake per connection.

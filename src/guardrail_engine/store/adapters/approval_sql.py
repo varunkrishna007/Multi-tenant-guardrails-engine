@@ -9,15 +9,21 @@ imports neither, so there is no cycle.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Collection
+from dataclasses import dataclass
 from typing import Any
 
 from guardrail_engine.admin.approvals import (
     Approval,
     ApprovalEvent,
     ApprovalNotFoundError,
+    ApprovalStaleError,
     ApprovalUse,
     ApprovalUsedError,
+    LoosenedAgent,
     check_usable,
+    loosened_snapshot,
 )
 
 LIFECYCLE_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext($1))"
@@ -25,7 +31,8 @@ LIFECYCLE_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext($1))"
 
 APPROVAL_COLUMNS = (
     "id, tenant_id, action, draft_hash, version, requested_by, requested_at, expires_at, status, "
-    "approved_by, approved_at, consumed_by, consumed_at, closed_at, close_reason"
+    "approved_by, approved_at, consumed_by, consumed_at, closed_at, close_reason, "
+    "loosened_agents"
 )
 EVENT_COLUMNS = (
     "tenant_id, at, approval_id, action, actor, draft_hash, version, detail, cross_tenant, operator"
@@ -40,6 +47,7 @@ def approval_from(row: Any) -> Approval:
         approved_by=row["approved_by"], approved_at=row["approved_at"],
         consumed_by=row["consumed_by"], consumed_at=row["consumed_at"],
         closed_at=row["closed_at"], close_reason=row["close_reason"],
+        loosened=tuple(LoosenedAgent.from_json(a) for a in json.loads(row["loosened_agents"])),
     )  # fmt: skip
 
 
@@ -73,6 +81,32 @@ async def lock_and_get(conn: Any, tenant_id: str, approval_id: str) -> Approval:
     return approval_from(row)
 
 
+@dataclass(frozen=True, slots=True)
+class _Agent:
+    agent_id: str
+    caller: str
+    version: int
+    keys: tuple[str, ...]
+
+    def thumbprints(self) -> tuple[str, ...]:
+        return self.keys
+
+
+async def _agents_now(conn: Any, tenant_id: str, ids: Collection[str]) -> list[_Agent]:
+    """The registry's agents among ``ids`` (062), on the caller's connection: **the registry
+    is in the policy store's database,** and its writes take the lock the caller holds."""
+    if not ids:
+        return []
+    rows = await conn.fetch(
+        "SELECT r.agent_id, r.caller, r.version, "
+        "ARRAY(SELECT k.thumbprint FROM agent_keys k "
+        "      WHERE k.tenant_id = r.tenant_id AND k.agent_id = r.agent_id) AS keys "
+        "FROM agent_registrations r WHERE r.tenant_id = $1 AND r.agent_id = ANY($2::text[])",
+        tenant_id, list(ids),
+    )  # fmt: skip
+    return [_Agent(r["agent_id"], r["caller"], r["version"], tuple(r["keys"])) for r in rows]
+
+
 async def consume(conn: Any, tenant_id: str, use: ApprovalUse) -> None:
     """Spend the approval for ``use``: read its row ``FOR UPDATE`` (the caller holds the lifecycle
     lock), check it is approved, in time, unused and for exactly what ``use`` names, then move
@@ -88,6 +122,10 @@ async def consume(conn: Any, tenant_id: str, use: ApprovalUse) -> None:
         raise ApprovalNotFoundError()
     approval = approval_from(row)
     check_usable(approval, use)
+    if use.loosened_ids is not None:  # M8-06: under the lock the registry's writes take
+        found = await _agents_now(conn, tenant_id, use.loosened_ids)
+        if loosened_snapshot(found, use.loosened_ids) != approval.loosened:
+            raise ApprovalStaleError()
     status = await conn.execute(
         "UPDATE tenant_approvals SET status = 'consumed', consumed_by = $3, consumed_at = $4 "
         "WHERE tenant_id = $1 AND id = $2 AND status = 'approved'",

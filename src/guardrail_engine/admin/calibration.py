@@ -4,6 +4,12 @@ For each **tenant** rule of the stored draft, the job finds the thresholds that 
 targets on its golden sets, by the sweep of B2 (:mod:`guardrail_engine.admin.sweep`), and
 the admin API shows them in ``/validate``; the tenant accepts or overrides each one.
 
+**Agent profiles** (M8-06). A profile's own rules are measured like the tenant's, **on the
+golden sets of that profile alone** and under that profile's compiled questions (the floor's, the
+packs', the tenant's and its own). The tenant's rules are measured on the sets of no profile,
+under the tenant's questions; they are not measured again inside any profile's set. So a pool
+below is a guard point's **and** a profile's, or the tenant's.
+
 **What is measured.** A golden example is labelled per guard point, not per rule, so a rule's
 examples are the tenant's labelled examples at the guard points the rule runs on: de-duplicated by
 content, leaving out quarantined rows and any content labelled both ways (the same pool the
@@ -111,7 +117,8 @@ from guardrail_engine.policy.compiler import PolicyCompiler
 from guardrail_engine.policy.document import ParsedBundle, read_bundle
 from guardrail_engine.policy.errors import PolicyInvalidError
 from guardrail_engine.policy.json_document import parse_json_text
-from guardrail_engine.policy.schema import GUARD_POINTS
+from guardrail_engine.policy.profiles import all_rules, document_rules
+from guardrail_engine.policy.schema import GUARD_POINTS, PROFILE_NAME_PATTERN
 from guardrail_engine.tenant_scope import TenantScope
 
 _T = "/v1/tenants/{tid}/guardrails"
@@ -300,6 +307,8 @@ class RuleSuggestion:
     excluded: dict[str, int] = field(default_factory=dict)
     """Examples left out of the rule's pool, by cause, never by content: ``deterministic``,
     ``too_large``, ``refused`` (see :func:`terminal_cause`) and ``held`` (the harm tripwire)."""
+    profile: str | None = None
+    """The agent profile whose rule it is (M8-06), measured on that profile's sets."""
 
     def as_dict(self) -> dict[str, Any]:
         s = self.suggestion
@@ -320,6 +329,7 @@ class RuleSuggestion:
             "unscored": self.unscored,
             "excluded": dict(self.excluded),
             "current": self.current,
+            **({} if self.profile is None else {"profile": self.profile}),
         }
 
 
@@ -385,6 +395,8 @@ class CalibrationRunReport:
     tripwire); counts only, never content."""
     version: int | None = None
     """The published version that was scored, or None for the draft."""
+    profile: str | None = None
+    """The agent profile whose rules were scored (M8-06), or None: the tenant's."""
 
 
 def _fail(code: str, path: str, message: str) -> DraftInvalidError:
@@ -478,14 +490,16 @@ class CalibrationService:
 
     # ------------------------------------------------------------------ the pool and scores
 
-    async def pool(self, scope: TenantScope, guard_point: str) -> list[PoolItem]:
-        """The tenant's labelled examples at ``guard_point`` that may be sent: over all its
-        golden sets, de-duplicated by normalised content, leaving out quarantined rows and
-        content labelled both ways."""
-        return (await self.pool_view(scope, guard_point))[0]
+    async def pool(
+        self, scope: TenantScope, guard_point: str, profile: str | None = None
+    ) -> list[PoolItem]:
+        """The tenant's labelled examples at ``guard_point`` that may be sent: over the golden
+        sets of ``profile`` (None: of no profile), de-duplicated by normalised content, leaving
+        out quarantined rows and content labelled both ways."""
+        return (await self.pool_view(scope, guard_point, profile))[0]
 
     async def pool_view(
-        self, scope: TenantScope, guard_point: str
+        self, scope: TenantScope, guard_point: str, profile: str | None = None
     ) -> tuple[list[PoolItem], int, int]:
         """:meth:`pool`, with how many contents it left out for carrying both labels and how
         many rows for being quarantined (the records say so)."""
@@ -494,6 +508,8 @@ class CalibrationService:
         labels: dict[str, set[str]] = {}
         quarantined = 0
         for info in await store.list(scope.tenant_id):
+            if info.profile != profile:
+                continue
             offset = 0
             while True:
                 page = await store.examples(
@@ -536,7 +552,7 @@ class CalibrationService:
         ``version``, the document of that published version is scored instead of the draft (the
         regression gate compares a draft with the active version's scores)."""
         scope = _scope_of(decision, CALIBRATE_DRAFT)
-        guard_point, version = _parse_calibrate(body)
+        guard_point, version, agent_profile = _parse_calibrate(body)
         if self._evaluator is None:
             raise EvaluatorUnavailableError()
         if version is None:
@@ -568,15 +584,22 @@ class CalibrationService:
         policy = policies.get(guard_point)
         tenant_keys = {
             f"t__{r.id}"
-            for r in parsed.bundle.rules
-            if guard_point in r.guard_points and f"t__{r.id}" not in derived
+            for r, owner in all_rules(parsed.bundle)
+            if owner == agent_profile
+            and guard_point in r.guard_points
+            and f"t__{r.id}" not in derived
         }
+        if policy is not None and agent_profile is not None and tenant_keys:
+            # the profile's questions, with the tenant's checks: its tool list mustn't stop an
+            # example before the model
+            policy = policy.asking(agent_profile)
         if policy is None or not tenant_keys & set(policy.questions):
+            whose = "tenant rule of its own" if agent_profile is None else "rule of that profile"
             raise _fail(
                 "calibrate.no_rules",
                 "$.guard_point",
-                f"the {'draft' if version is None else f'version {version}'} has no tenant rule "
-                f"of its own at {guard_point!r} to calibrate",
+                f"the {'draft' if version is None else f'version {version}'} has no {whose} "
+                f"at {guard_point!r} to calibrate",
             )
         scoring = scoring_hash(
             guard_point, policy.questions, floor_refs(parsed),
@@ -594,6 +617,7 @@ class CalibrationService:
                 tenant_keys,
                 await self.targets_for(scope),
                 version,
+                agent_profile,
             )
         finally:
             self._running.discard(scope.tenant_id)
@@ -607,11 +631,12 @@ class CalibrationService:
         tenant_keys: set[str],
         targets: TargetsView,
         version: int | None = None,
+        agent_profile: str | None = None,
     ) -> CalibrationRunReport:
         assert self._evaluator is not None
         evaluator = self._evaluator
         store = self._store.scoped(scope)
-        pool = await self.pool(scope, guard_point)
+        pool = await self.pool(scope, guard_point, agent_profile)
         hashes = [item.hash for item in pool]
         have = await store.get_scores(scope.tenant_id, scoring, guard_point, hashes)
         attempts = await store.get_outcomes(scope.tenant_id, scoring, guard_point, hashes)
@@ -690,6 +715,7 @@ class CalibrationService:
             failed_now=failed_now,
             excluded=excluded,
             version=version,
+            profile=agent_profile,
         )
 
     # ------------------------------------------------------------------ suggestions
@@ -708,12 +734,14 @@ class CalibrationService:
         derived = floor_derived_keys(self._catalog, parsed)
         floor = floor_refs(parsed)
         rules: list[RuleSuggestion] = []
-        for rule in parsed.bundle.rules:
+        for rule, owner in all_rules(parsed.bundle):
             key = f"t__{rule.id}"
             if key in derived:
                 continue
             rules.append(
-                await self._for_rule(scope, compiled, parsed, floor, rule, key, targets.targets)
+                await self._for_rule(
+                    scope, compiled, parsed, floor, rule, key, targets.targets, owner
+                )
             )
         return SuggestionReport(
             targets, draft.etag.strip('"'), compiled.bundle_hash, floor, tuple(rules)
@@ -727,6 +755,7 @@ class CalibrationService:
         floor: Sequence[str],
         rule: Any,
         key: str,
+        profile: str | None = None,
     ) -> PoolStatus:
         """What stored scores say about the rule's pool, over the guard points it runs on:
         the ``(p, positive)`` pairs, how many examples are unscored (``calibrate`` can fix
@@ -734,10 +763,10 @@ class CalibrationService:
         store = self._store.scoped(scope)
         status = PoolStatus()
         for gp in sorted(rule.guard_points):
-            cgp = compiled.guard_points.get(gp)
+            cgp = compiled.guard_point(gp, profile)
             if cgp is None or key not in cgp.questions:
                 continue
-            pool, both_labels, quarantined = await self.pool_view(scope, gp)
+            pool, both_labels, quarantined = await self.pool_view(scope, gp, profile)
             status.exclude("both_labels", both_labels)
             status.exclude("quarantined", quarantined)
             hashes = [i.hash for i in pool]
@@ -773,16 +802,10 @@ class CalibrationService:
         rule: Any,
         key: str,
         targets: Targets,
+        profile: str | None = None,
     ) -> RuleSuggestion:
-        status = await self._scores_for(scope, compiled, parsed, floor, rule, key)
-        cr = next(
-            (
-                cgp.rules[key]
-                for gp in sorted(rule.guard_points)
-                if (cgp := compiled.guard_points.get(gp)) is not None and key in cgp.rules
-            ),
-            None,
-        )
+        status = await self._scores_for(scope, compiled, parsed, floor, rule, key, profile)
+        cr = _compiled_rule(compiled, rule, key, profile)
         current = {
             "block_at": None if cr is None else cr.block_at,
             "escalate_at": None if cr is None else cr.escalate_at,
@@ -791,7 +814,7 @@ class CalibrationService:
         return RuleSuggestion(
             rule.id, key, tuple(sorted(rule.guard_points)),
             sweep(status.pairs, targets, max_action=cap),
-            len(status.pairs), status.unscored, current, dict(status.excluded),
+            len(status.pairs), status.unscored, current, dict(status.excluded), profile,
         )  # fmt: skip
 
     async def decide_thresholds(
@@ -822,7 +845,7 @@ class CalibrationService:
             )
         by_id = {r.rule: r for r in report.rules}
         document = json.loads(draft.document)
-        rules_json = {r.get("id"): r for r in document.get("rules", []) if isinstance(r, dict)}
+        rules_json = {r.get("id"): r for r, _ in document_rules(document)}
         events: list[dict[str, Any]] = []
         errors: list[DraftError] = []
         for rule_id, want in wanted.items():
@@ -917,20 +940,13 @@ class CalibrationService:
         floor = floor_refs(parsed)
         failures: list[GateFailure] = []
         parts: list[str] = []
-        for rule in parsed.bundle.rules:
+        for rule, owner in all_rules(parsed.bundle):
             key = f"t__{rule.id}"
             if rule.mode != "enforce" or key in derived:
                 continue
-            status = await self._scores_for(scope, compiled, parsed, floor, rule, key)
+            status = await self._scores_for(scope, compiled, parsed, floor, rule, key, owner)
             pairs, unscored = status.pairs, status.unscored
-            cr = next(
-                (
-                    cgp.rules[key]
-                    for gp in sorted(rule.guard_points)
-                    if (cgp := compiled.guard_points.get(gp)) is not None and key in cgp.rules
-                ),
-                None,
-            )
+            cr = _compiled_rule(compiled, rule, key, owner)
             block_at = None if cr is None else cr.block_at
             if cr is not None and cr.max_action == "escalate":
                 # A rule that can only escalate (a fork of a capped platform rule) never
@@ -944,9 +960,10 @@ class CalibrationService:
                         "precision",
                         f"{unscored} of the rule's golden examples have no stored score for the "
                         "rule as worded now; run POST /draft/calibrate for each of its guard "
-                        "points before enforcing" + _left_out(status)
+                        "points before enforcing" + _for_profile(owner) + _left_out(status)
                         if unscored or not pairs
                         else "the rule has no block threshold",
+                        profile=owner,
                     )
                 )
                 continue
@@ -964,6 +981,7 @@ class CalibrationService:
                         f"at block_at {block_at}: {shown}, below the target "
                         f"{targets.block_precision:.2f} on {len(pairs)} golden examples"
                         + _left_out(status),
+                        profile=owner,
                     )
                 )
             else:
@@ -996,6 +1014,10 @@ class CalibrationService:
             for config in parsed.bundle.guard_points.values()
             for tool in (config.tool_allowlist or ())
         }
+        if (section := parsed.bundle.agent_profiles) is not None:  # M8-06
+            for found in section.profiles.values():
+                named |= set(found.tools or ())
+                named |= set((found.loosens.tools if found.loosens else None) or ())
         missing = sorted(named - set(profile.tools))
         if missing:
             # A stub the profile refuses: the compile below says why.
@@ -1033,14 +1055,17 @@ class CalibrationService:
         old, old_shape = read_bundle(active_document)
         if new is None or shape:
             return [], ""  # the compiler reports it
-        old_rules = {r.id: r for r in old.bundle.rules} if old is not None else {}
+        # by profile and id: a rule moved to another profile, or to or from the tenant's, is
+        # measured on other sets under other questions, so it is a new rule here, as a renamed
+        # one is. Its soak starts again too.
+        old_rules = {(p, r.id): r for r, p in all_rules(old.bundle)} if old is not None else {}
         derived_new = floor_derived_keys(self._catalog, new)
         candidates = [
-            r
-            for r in new.bundle.rules
+            (r, p)
+            for r, p in all_rules(new.bundle)
             if r.mode == "enforce"
             and f"t__{r.id}" not in derived_new
-            and (was := old_rules.get(r.id)) is not None
+            and (was := old_rules.get((p, r.id))) is not None
             and was.mode == "enforce"
         ]
         if old is None or old_shape:
@@ -1061,13 +1086,17 @@ class CalibrationService:
         floor_new, floor_old = floor_refs(new), floor_refs(old)
         failures: list[GateFailure] = []
         parts: list[str] = []
-        for rule in candidates:
+        for rule, owner in candidates:
             key = f"t__{rule.id}"
-            was = old_rules[rule.id]
+            was = old_rules[owner, rule.id]
             if key in derived_old:
                 continue
-            new_status = await self._scores_for(scope, compiled_new, new, floor_new, rule, key)
-            old_status = await self._scores_for(scope, compiled_old, old, floor_old, was, key)
+            new_status = await self._scores_for(
+                scope, compiled_new, new, floor_new, rule, key, owner
+            )
+            old_status = await self._scores_for(
+                scope, compiled_old, old, floor_old, was, key, owner
+            )
             missing = []
             if old_status.unscored or not old_status.pairs:
                 missing.append(
@@ -1085,13 +1114,17 @@ class CalibrationService:
                     GateFailure(
                         rule.id,
                         "regression",
-                        "recall can't be compared: " + "; ".join(missing) + REWORDED_HINT,
+                        "recall can't be compared: "
+                        + "; ".join(missing)
+                        + _for_profile(owner)
+                        + REWORDED_HINT,
+                        profile=owner,
                     )
                 )
                 continue
             old_at, new_at = (
-                _escalate_at(compiled_old, was, key),
-                _escalate_at(compiled_new, rule, key),
+                _escalate_at(compiled_old, was, key, owner),
+                _escalate_at(compiled_new, rule, key, owner),
             )
             if old_at is None or new_at is None:
                 continue
@@ -1109,6 +1142,7 @@ class CalibrationService:
                         f"(acting at p >= {old_at}) to {compared.after:.3f} on this one "
                         f"(p >= {new_at}), over {compared.positives} golden positives "
                         f"({compared.composition(new_status)})",
+                        profile=owner,
                     )
                 )
             else:
@@ -1156,11 +1190,11 @@ class CalibrationService:
         derived_new = floor_derived_keys(self._catalog, new)
         derived_old = floor_derived_keys(self._catalog, old)
         floor_new, floor_old = floor_refs(new), floor_refs(old)
-        old_rules = {r.id: r for r in old.bundle.rules}
+        old_rules = {(p, r.id): r for r, p in all_rules(old.bundle)}
         exempt: dict[str, str] = {}
-        for rule in new.bundle.rules:
+        for rule, owner in all_rules(new.bundle):
             key = f"t__{rule.id}"
-            was = old_rules.get(rule.id)
+            was = old_rules.get((owner, rule.id))
             if (
                 rule.mode != "enforce"
                 or key in derived_new
@@ -1170,8 +1204,12 @@ class CalibrationService:
                 or _without_thresholds(rule) != _without_thresholds(was)
             ):
                 continue
-            new_status = await self._scores_for(scope, compiled_new, new, floor_new, rule, key)
-            old_status = await self._scores_for(scope, compiled_old, old, floor_old, was, key)
+            new_status = await self._scores_for(
+                scope, compiled_new, new, floor_new, rule, key, owner
+            )
+            old_status = await self._scores_for(
+                scope, compiled_old, old, floor_old, was, key, owner
+            )
             if (
                 new_status.unscored
                 or old_status.unscored
@@ -1180,10 +1218,10 @@ class CalibrationService:
                 or new_status.negatives < SOAK_REPLACEMENT_MIN_SIDE
             ):
                 continue
-            block_at = _block_at(compiled_new, rule, key)
+            block_at = _block_at(compiled_new, rule, key, owner)
             old_at, new_at = (
-                _escalate_at(compiled_old, was, key),
-                _escalate_at(compiled_new, rule, key),
+                _escalate_at(compiled_old, was, key, owner),
+                _escalate_at(compiled_new, rule, key, owner),
             )
             if block_at is None or old_at is None or new_at is None:
                 continue
@@ -1263,7 +1301,9 @@ def _acted(item: ItemState, threshold: float) -> bool:
     return item.p is not None and item.p >= threshold - 1e-9
 
 
-def _cannot_measure(rules: Sequence[Any], version: int, why: str) -> tuple[list[GateFailure], str]:
+def _cannot_measure(
+    rules: Sequence[tuple[Any, str | None]], version: int, why: str
+) -> tuple[list[GateFailure], str]:
     """The active version can't be measured and it isn't the floor case: refuse each rule that
     would have been compared."""
     failures = [
@@ -1271,8 +1311,9 @@ def _cannot_measure(rules: Sequence[Any], version: int, why: str) -> tuple[list[
             rule.id,
             "regression",
             f"recall can't be compared: the active version v{version} can't be measured ({why})",
+            profile=owner,
         )
-        for rule in rules
+        for rule, owner in rules
     ]
     return failures, f"regression gate: v{version} can't be measured ({why})"
 
@@ -1293,21 +1334,34 @@ def _without_thresholds(rule: Any) -> dict[str, Any]:
     return {k: v for k, v in rule.model_dump(mode="json").items() if k not in THRESHOLD_FIELDS}
 
 
-def _block_at(compiled: Any, rule: Any, key: str) -> float | None:
+def _compiled_rule(compiled: Any, rule: Any, key: str, profile: str | None) -> Any:
+    """The rule as compiled for its owner, at the first of its guard points that has it."""
     for gp in sorted(rule.guard_points):
-        cgp = compiled.guard_points.get(gp)
+        cgp = compiled.guard_point(gp, profile)
         if cgp is not None and key in cgp.rules:
-            return cgp.rules[key].block_at
+            return cgp.rules[key]
     return None
 
 
-def _escalate_at(compiled: Any, rule: Any, key: str) -> float | None:
+def _block_at(compiled: Any, rule: Any, key: str, profile: str | None = None) -> float | None:
+    found = _compiled_rule(compiled, rule, key, profile)
+    return None if found is None else found.block_at
+
+
+def _escalate_at(compiled: Any, rule: Any, key: str, profile: str | None = None) -> float | None:
     """The rule's effective ``escalate_at`` in a compiled version: where it starts to act."""
-    for gp in sorted(rule.guard_points):
-        cgp = compiled.guard_points.get(gp)
-        if cgp is not None and key in cgp.rules:
-            return cgp.rules[key].escalate_at
-    return None
+    found = _compiled_rule(compiled, rule, key, profile)
+    return None if found is None else found.escalate_at
+
+
+def _for_profile(profile: str | None) -> str:
+    """What a gate's message adds for a profile's rule: where its evidence has to be."""
+    if profile is None:
+        return ""
+    return (
+        f' (a rule of the agent profile {profile!r}: send "profile": "{profile}" to calibrate, '
+        "and its examples are those of that profile's golden sets)"
+    )
 
 
 def _left_out(status: PoolStatus) -> str:
@@ -1334,15 +1388,17 @@ def _suggested(found: RuleSuggestion) -> dict[str, Any] | None:
     }
 
 
-_CALIBRATE_FIELDS = {"guard_point", "version"}
+_CALIBRATE_FIELDS = {"guard_point", "version", "profile"}
 
 
-def _parse_calibrate(body: bytes) -> tuple[str, int | None]:
+def _parse_calibrate(body: bytes) -> tuple[str, int | None, str | None]:
     doc, problems = parse_json_text(body)
     if problems:
         raise DraftInvalidError(_convert(problems))
     if not isinstance(doc, dict) or set(doc) - _CALIBRATE_FIELDS:
-        raise _fail("calibrate.request", "$", "an object with guard_point and optionally version")
+        raise _fail(
+            "calibrate.request", "$", "an object with guard_point and optionally version, profile"
+        )
     guard_point = doc.get("guard_point")
     if guard_point not in GUARD_POINTS:
         raise _fail("calibrate.guard_point", "$.guard_point", f"one of {', '.join(GUARD_POINTS)}")
@@ -1351,7 +1407,12 @@ def _parse_calibrate(body: bytes) -> tuple[str, int | None]:
         isinstance(version, bool) or not isinstance(version, int) or version < 1
     ):
         raise _fail("calibrate.version", "$.version", "a version number, 1 or more")
-    return guard_point, version
+    profile = doc.get("profile")
+    if profile is not None and (
+        not isinstance(profile, str) or not PROFILE_NAME_PATTERN.fullmatch(profile)
+    ):
+        raise _fail("calibrate.profile", "$.profile", "an agent profile's name")
+    return guard_point, version, profile
 
 
 def _parse_decisions(body: bytes) -> tuple[str | None, dict[str, dict[str, Any]]]:

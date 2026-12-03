@@ -11,7 +11,10 @@ others (an unknown member is a 400, so a ``tenant_id`` can't be smuggled in):
 * ``conversation``: a list of items, oldest first, each ``{"type": "turn", "role", "text"}``,
   ``{"type": "plan", "text"}``, ``{"type": "tool_call", "tool", "arguments"}`` or
   ``{"type": "tool_result", "tool", "result"}``;
-* ``conversation_id``, ``tool``, ``request_id``: optional text.
+* ``conversation_id``, ``tool``, ``request_id``: optional text;
+* ``typed_by_user``: optional, ``true`` only at ``input`` (M6-04 step 4): the content is what the
+  user typed. A runtime that can't say so sends nothing. It is believed only for a context that
+  names a run.
 
 **The response** is the public :class:`~guardrail_engine.sdk.result.GuardResult` as JSON, and
 nothing of the verdict beyond it: not the rules' probabilities, thresholds or per-rule evaluation
@@ -46,7 +49,15 @@ it reads the body (a 401), so every answer carries the caller's id; if the body 
 MAX_REQUEST_ID_CHARS = 128
 
 REQUEST_MEMBERS = frozenset(
-    {"guard_point", "content", "conversation", "conversation_id", "tool", "request_id"}
+    {
+        "guard_point",
+        "content",
+        "conversation",
+        "conversation_id",
+        "tool",
+        "request_id",
+        "typed_by_user",
+    }
 )
 
 RESULT_MEMBERS = (
@@ -130,8 +141,9 @@ def request_to_body(
     conversation_id: str | None = None,
     tool: str | None = None,
     request_id: str | None = None,
+    typed_by_user: bool = False,
 ) -> dict[str, Any]:
-    return {
+    body: dict[str, Any] = {
         "guard_point": guard_point,
         "content": content,
         "conversation": [item_to_wire(i) for i in conversation],
@@ -139,6 +151,9 @@ def request_to_body(
         "tool": tool,
         "request_id": request_id,
     }
+    if typed_by_user:  # sent only when true, so every other body is as it was
+        body["typed_by_user"] = True
+    return body
 
 
 def request_from_body(doc: object) -> tuple[Any, Any, dict[str, Any]]:
@@ -155,6 +170,11 @@ def request_from_body(doc: object) -> tuple[Any, Any, dict[str, Any]]:
     conversation = doc.get("conversation", [])
     if not isinstance(conversation, list):
         raise WireError("conversation must be a list")
+    typed = doc.get("typed_by_user", False)
+    if not isinstance(typed, bool):
+        raise WireError("typed_by_user must be true or false")
+    if typed and doc["guard_point"] != "input":
+        raise WireError("typed_by_user is only for an input check")
     return (
         doc["guard_point"],
         doc["content"],
@@ -163,6 +183,7 @@ def request_from_body(doc: object) -> tuple[Any, Any, dict[str, Any]]:
             "conversation_id": _optional_text(doc, "conversation_id"),
             "tool": _optional_text(doc, "tool"),
             "request_id": _optional_text(doc, "request_id"),
+            "typed_by_user": typed,
         },
     )
 

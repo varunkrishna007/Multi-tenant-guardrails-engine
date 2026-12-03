@@ -70,6 +70,10 @@ class DecisionFilter:
     """A rule key that **fired** (escalated or blocked, enforce or shadow) in the record."""
     decision: str | None = None
     guard_point: str | None = None
+    agent: str | None = None
+    """M8-04: an agent id."""
+    agent_profile: str | None = None
+    """M8-06: an agent profile's name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,12 +163,23 @@ class InMemoryDecisionRecords:
             del self._rows[i]
         return {table: len(mine[:limit])}
 
+    async def count_without_agent(self, scope: TenantScope, since: datetime, most: int) -> int:
+        found = sum(
+            record.tenant_id == scope.tenant_id and record.agent_id is None and record.ts >= since
+            for _, record in self._rows
+        )
+        return min(found, most)
+
     async def page(
         self, scope: TenantScope, flt: DecisionFilter, limit: int, after: Position | None
     ) -> list[StoredDecision]:
         found = []
         for ident, record in self._rows:
             if record.tenant_id != scope.tenant_id or not flt.start <= record.ts < flt.end:
+                continue
+            if flt.agent is not None and record.agent_id != flt.agent:
+                continue
+            if flt.agent_profile is not None and record.agent_profile != flt.agent_profile:
                 continue
             if flt.guard_point is not None and record.guard_point != flt.guard_point:
                 continue

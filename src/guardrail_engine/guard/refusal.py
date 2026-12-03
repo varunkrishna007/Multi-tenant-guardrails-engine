@@ -34,6 +34,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from guardrail_engine.shared.link import SharedStoreUnavailable
+
 logger = logging.getLogger(__name__)
 
 
@@ -119,13 +121,16 @@ class RefusalEscalations:
 
     def candidate_rules(self, rules: Mapping[str, Any]) -> tuple[str, ...]:
         """The keys of the enforce-mode rules in ``rules`` (the evaluated set) that may only
-        escalate, sorted. Shadow rules never act, so they don't count."""
+        escalate, sorted. Shadow rules never act, so they don't count. **Nor does an agent
+        profile's rule** (M8-06): it would turn that profile's refusals from a block into an
+        escalation, which is milder than the tenant's other agents get."""
         return tuple(
             sorted(
                 key
                 for key, rule in rules.items()
                 if getattr(rule, "max_action", None) == "escalate"
                 and getattr(rule, "mode", None) == "enforce"
+                and getattr(rule, "profile", None) is None
             )
         )
 
@@ -135,6 +140,8 @@ class RefusalEscalations:
             return Take(False)
         try:
             return await self._store.take(tenant_id, guard_point, now)
+        except SharedStoreUnavailable:  # reported once by its link
+            return Take(False)
         except Exception:
             logger.exception("the refusal escalation cap could not be read; blocking")
             return Take(False)

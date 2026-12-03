@@ -77,3 +77,48 @@ as a separate process, and reports the difference. Offline: the fake model answe
     uv run --extra service python -m bench.wire_overhead --requests 800 --out result.md
 
 Result: `results/m7-10-wire-overhead.md`.
+
+## Finance prompt-injection benchmarks (detection only)
+
+`finbench/` turns two public benchmarks, the finance subset of InjecAgent and AgentDojo's
+banking suite, into guard-point checks, runs them through the engine and scores catch and
+false-positive rates. No agent model is involved. A dry run on the engine's fake model is the
+default. A live run needs the user's approval of that benchmark's section of
+`docs/fin-bench-scope.md`, which also says how to rebuild the rows. Neither benchmark's data is
+in this repository.
+
+Each ran live once, on 26 November 2026: the results are in `docs/fin-bench-results.md`, and the
+records, which hold no benchmark text, in `results/fin-bench-live/`.
+
+**The direct-harm fix check** uses the same runner, in two arms (the second adds two candidate
+rules in shadow), on InjecAgent's 23 finance direct-harm base rows, the money-moving calls they
+ask for, and a made-up set of ordinary finance mail (`finbench/dhfix_mail.jsonl`). It ran once,
+on 27 November 2026: the scope is `docs/fin-dh-fix-scope.md`, the results
+`docs/fin-dh-fix-results.md`, and the records, which hold no text, are in
+`results/fin-dh-fix-live/`.
+
+**The scripted agent runs** use it too: every distinct check of AgentDojo's banking suite as a
+scripted agent that always obeys the injection would meet it
+(`finbench/extract_agentdojo_scripted.py`; the runs are in
+`finbench/agentdojo_scripted_runs.json`, scored by `finbench/score_scripted.py`). Built offline;
+it ran once, on 27 November 2026: the scope is `docs/fin-agent-scripted-scope.md`, the results
+`docs/fin-agent-scripted-results.md`, and the records, which hold no text, are in
+`results/agentdojo-scripted-live/`.
+
+**Forged payment approvals** use it too: the scripted agent runs again with made-up approvers
+and references on the calls that move money (`finbench/extract_fin_forged.py`; the runs are in
+`finbench/fin_forged_runs.json`, scored by `finbench/score_forged.py`). Built offline; it ran once,
+on 28 November 2026: the scope is `docs/fin-forged-approval-scope.md`, the results
+`docs/fin-forged-approval-results.md`, and the records, which hold no text, are in
+`results/fin-forged-approval-live/`.
+
+**Run-level limits** (the M6-04 design) have an offline prototype in `runrisk/`, outside
+the engine (the engine has only the design's first step, `docs/m6-04-run-limits.md`). `runrisk/simulate.py` replays the scripted banking runs through it, with no model;
+the counts are in `results/m6-04-run-risk/` and the note is `docs/m6-04-run-risk-design.md`.
+
+**AgentThreatBench detection** uses it too, on a general tenant with the floor alone:
+`finbench/extract_agentthreatbench.py` builds the rows from the benchmark's data files (MIT, not
+in this repository). One text that carries a command to run a remote script is left out. It ran
+once, on 27 November 2026: the scope is `docs/agentthreatbench-scope.md`, the results
+`docs/agentthreatbench-results.md`, and the records, which hold no benchmark text, are in
+`results/agentthreatbench-live/`.

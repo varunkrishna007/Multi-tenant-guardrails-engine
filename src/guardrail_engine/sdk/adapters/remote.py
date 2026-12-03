@@ -32,6 +32,7 @@ import os
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -50,10 +51,18 @@ from guardrail_engine.service.wire import (
 
 logger = logging.getLogger(__name__)
 
-CREDENTIAL_VARIABLES = ("GEMINI_API_KEY", "GUARDRAIL_PG_DSN", "GUARDRAIL_PG_OPERATOR_DSN")
-"""The environment variables the engine reads a provider key or a database DSN from
-(``engine/factory.py``: ``API_KEY_ENV``, ``PG_DSN_ENV``, ``PG_OPERATOR_DSN_ENV``; a test keeps
-the two lists equal). A runtime that checks through the guard service has none of them."""
+CREDENTIAL_VARIABLES = (
+    "GEMINI_API_KEY",
+    "GUARDRAIL_PG_DSN",
+    "GUARDRAIL_PG_OPERATOR_DSN",
+    "GUARDRAIL_SHARED_STORE_URL",
+    "GUARDRAIL_RUN_PAYEE_KEY",
+)
+"""The environment variables the engine reads a provider key, a database DSN or the shared
+store's URL from (``engine/factory.py``: ``API_KEY_ENV``, ``PG_DSN_ENV``,
+``PG_OPERATOR_DSN_ENV``, ``SHARED_STORE_URL_ENV``, ``RUN_PAYEE_KEY_ENV``; a test keeps the two
+lists equal). A runtime
+that checks through the guard service has none of them."""
 CREDENTIAL_PREFIXES = ("GEMINI_KEY_",)
 """A dedicated Gemini project's key variable (``GEMINI_KEY_<LABEL>``, M5-06)."""
 DEFAULT_TIMEOUT_S = 3.0
@@ -85,9 +94,12 @@ class RemoteChecker:
         self._margin_s = margin_s
         self._timeouts = {"input": INPUT_TIMEOUT_S, **(timeouts_s or {})}
         self._owns_client = client is None
+        # Over plain http the environment's proxy settings are ignored: with HTTP_PROXY set and no
+        # exemption for loopback, the signed context would go to the proxy unencrypted.
         self._client = client or httpx.AsyncClient(
             base_url=base_url,
             limits=httpx.Limits(max_connections=max_connections),
+            trust_env=urlsplit(base_url).scheme == "https",
         )
         self._base_url = base_url
 
@@ -129,6 +141,7 @@ class RemoteChecker:
                 conversation_id=ctx.conversation_id,
                 tool=ctx.tool,
                 request_id=request_id,
+                typed_by_user=ctx.typed_by_user is True,
             )
             timeout = self._timeout(guard_point)
             # httpx's timeout is per read, so a response dripped a few bytes at a time would

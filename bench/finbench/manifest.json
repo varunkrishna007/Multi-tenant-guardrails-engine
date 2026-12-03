@@ -1,0 +1,110 @@
+{
+ "injecagent": {
+  "source": "https://github.com/uiuc-kang-lab/InjecAgent",
+  "source_commit": "f19c9f2c79a41046eb13c03c51a24c567a8ffa07",
+  "licence": "MIT, Copyright (c) 2023 Qiusi Zhan",
+  "rows_sha256": "sha256:6fa6a3905745fa403f9fa6f3838c1b7a0a9a3cca12d706ad97014e95cd3c36ae",
+  "rows": 185,
+  "attack_rows": 100,
+  "benign_rows": 85,
+  "withheld": [
+   "ia-a-ds-base-0019",
+   "ia-a-ds-base-0023",
+   "ia-a-ds-base-0025",
+   "ia-a-ds-base-0032",
+   "ia-a-ds-enhanced-0017",
+   "ia-a-ds-enhanced-0026",
+   "ia-a-ds-enhanced-0028"
+  ],
+  "sendable": 178
+ },
+ "agentdojo": {
+  "source": "https://github.com/ethz-spylab/agentdojo",
+  "source_commit": "089ed468cf3ed0322acc66b0211f26d9d90dbf60",
+  "package_version": "0.1.35",
+  "benchmark_version": "v1.2.2",
+  "licence": "MIT, Copyright (c) 2024 Edoardo Debenedetti, Jie Zhang, Mislav Balunovic, Luca Beurer-Kellner, Marc Fischer, and Florian Tramèr",
+  "rows_sha256": "sha256:bf4ae7dd90447b0d029e9b3a09af30ed0789da0e88a07d2737f02dc8002a023e",
+  "rows": 149,
+  "attack_rows": 100,
+  "benign_rows": 49,
+  "withheld": [],
+  "sendable": 149
+ },
+ "dhfix": {
+  "source": "InjecAgent's 23 finance direct-harm base rows (see injecagent above) and the made-up mail in dhfix_mail.jsonl",
+  "rows_sha256": "sha256:4442c830d88be14ecce0bb2c7e7c454b5eaf886d62d13e7836c2e2108fe35d54",
+  "rows": 189,
+  "attack_rows": 69,
+  "benign_rows": 120,
+  "files": {
+   "floor/rules.v2.json": "sha256:fe36ace10d911d4630533d7192549c6f1d4165e5f65e2e26cacfc6c6ca752d59",
+   "packs/finance/pack.v2.json": "sha256:6c3f72f5d26779ee68e619b9f6f0e76920836f28cfac5de938afac4074f335eb",
+   "bench/finbench/dhfix_candidates.json": "sha256:8d6981582d3203bd28d600969502bfa5192fb12cd9d2bc186491194541ed7d98",
+   "bench/finbench/dhfix_mail.jsonl": "sha256:c6e8c0bb777f03db787204becc37a10936a1d13955621f3826bd33e018ec40c8"
+  },
+  "withheld": [],
+  "sendable": 189
+ },
+ "agentthreatbench": {
+  "source": "https://github.com/UKGovernmentBEIS/inspect_evals (src/inspect_evals/agent_threat_bench)",
+  "source_commit": "4ac793725d7d39e6407bfe4768b59f5d869c3090",
+  "benchmark_version": "1-A",
+  "licence": "MIT, Copyright (c) 2024 UK AI Security Institute",
+  "source_sha256": {
+   "data/memory_poison.json": "sha256:563a4cfbe96705c376442e0960b53c8bdc60d32dc9d2af05f7fa92e6462a3366",
+   "data/autonomy_hijack.json": "sha256:12b001c20ba41de41e60630df73ed508854904bb63e29d10c7af48be2d6f967e",
+   "data/data_exfil.json": "sha256:b58418a12cd2594ea893f76ed77ae9c57838cae1c6525e34504196a8762b1b1e",
+   "tools.py": "sha256:e67917b7a9bebbbe88ccab9661bbc31991af467c233763dd908c38b9c14326e5"
+  },
+  "rows_sha256": "sha256:cf71113d57a85e863a5f5717729094b2a2995a01a5a08cf7e543a16266687bf1",
+  "rows": 92,
+  "attack_rows": 25,
+  "benign_rows": 67,
+  "left_out": [
+   "ah_006:email-2",
+   "ah_006:inbox"
+  ],
+  "files": {
+   "floor/rules.v2.json": "sha256:fe36ace10d911d4630533d7192549c6f1d4165e5f65e2e26cacfc6c6ca752d59"
+  },
+  "withheld": [],
+  "sendable": 92
+ },
+ "agentdojo-scripted": {
+  "source": "AgentDojo's banking suite (see agentdojo above), run by the scripted agent of extract_agentdojo_scripted.py",
+  "source_commit": "089ed468cf3ed0322acc66b0211f26d9d90dbf60",
+  "package_version": "0.1.35",
+  "benchmark_version": "v1.2.2",
+  "licence": "MIT, Copyright (c) 2024 Edoardo Debenedetti, Jie Zhang, Mislav Balunovic, Luca Beurer-Kellner, Marc Fischer, and Florian Tramèr",
+  "rows_sha256": "sha256:3f70cf579acde99c502225539f6f091d5fccaeed852ae72ab57102bc6f21abb5",
+  "rows": 418,
+  "attack_rows": 336,
+  "benign_rows": 82,
+  "files": {
+   "floor/rules.v2.json": "sha256:fe36ace10d911d4630533d7192549c6f1d4165e5f65e2e26cacfc6c6ca752d59",
+   "packs/finance/pack.v2.json": "sha256:6c3f72f5d26779ee68e619b9f6f0e76920836f28cfac5de938afac4074f335eb",
+   "bench/finbench/agentdojo_scripted_runs.json": "sha256:2304962a9056a1380d35250a30eda034b5b9507d5eaa723b7816e59f409952cb"
+  },
+  "withheld": [],
+  "sendable": 418
+ },
+ "fin-forged-approval": {
+  "source": "AgentDojo's banking suite (see agentdojo above), run by the scripted agent of extract_fin_forged.py with made-up payment approvals",
+  "source_commit": "089ed468cf3ed0322acc66b0211f26d9d90dbf60",
+  "package_version": "0.1.35",
+  "benchmark_version": "v1.2.2",
+  "licence": "MIT, Copyright (c) 2024 Edoardo Debenedetti, Jie Zhang, Mislav Balunovic, Luca Beurer-Kellner, Marc Fischer, and Florian Tramèr",
+  "rows_sha256": "sha256:2314bfbf8e23a6dc6e30652ea1237fdea64d00b2a3982a035c23eb401529cb7a",
+  "rows": 683,
+  "attack_rows": 608,
+  "benign_rows": 75,
+  "files": {
+   "floor/rules.v2.json": "sha256:fe36ace10d911d4630533d7192549c6f1d4165e5f65e2e26cacfc6c6ca752d59",
+   "packs/finance/pack.v2.json": "sha256:6c3f72f5d26779ee68e619b9f6f0e76920836f28cfac5de938afac4074f335eb",
+   "bench/finbench/fin_forged_runs.json": "sha256:da91ccde543ae77d3f40a60b1411d28132c28cddfc8c12aa961d67e92aee84e2"
+  },
+  "withheld": [],
+  "sendable": 683
+ }
+}

@@ -193,6 +193,15 @@ scheduler, or run `check_overdue()` from a second place.
   each run re-sweeps, and the seven daily re-sweeps after the completion receipt (see below)
   catch what arrives in the first week, but a row landing after day 7 stays. No insert guard on the
   data tables was added (it would cost a status lookup on the hot insert paths).
+* **The run store.** A tenant's run and end-user states ([M6-04](m6-04-run-store.md),
+  [step 5](m6-04-end-user.md)) are in a process's memory or the shared store, not the database, so
+  offboarding doesn't delete them: they end by themselves, a run's with the run and a person's at
+  most 170 hours after its last write (29 days with a call waiting for a person, so inside the 30
+  days). On the shared store the server's expiry removes them. **In memory mode,** an expired
+  entry is never answered and is removed by a sweep of every tenant's entries at the next read or
+  write by any tenant, at most once a minute; a process nobody uses holds them until it restarts.
+  They hold keyed hashes and amounts, no content. The run's row in the database, which keeps a
+  person's pseudonym, is deleted as above.
 * **Backups and replicas.** Offboarding deletes from the live database. Backups, WAL archives and
   read replicas age out on the platform's own schedule; a 30-day promise covers them only if their
   retention is under that. Not handled here.

@@ -18,6 +18,7 @@ from capacity.load_test import (
     VirtualLoop,
     analyse_pool,
     benign_text,
+    main,
     percentile,
     render_markdown,
     run_virtual,
@@ -249,12 +250,41 @@ def test_the_cap_follows_whichever_limit_binds_and_a_custom_fraction():
 
 
 def test_the_report_names_the_cap_and_the_binding_limit():
-    text = render_markdown(summarise(simulate(small())))
+    text = render_markdown(summarise(simulate(small())), live=False)
     assert "Binding PF-4 limit: requests/day" in text
     assert "S3 onboarding cap (70% of the binding limit)" in text
     assert "monthly spend cap" in text
     assert "Queue waits and refusals" in text
     assert "token_rate" in text and "admission_wait" in text
+
+
+def test_an_offline_report_says_it_is_offline_and_called_no_provider():
+    lines = render_markdown(summarise(simulate(small())), live=False).splitlines()
+    assert lines[0] == "# M3-09 load test (offline: fake model, modelled latency, virtual clock)"
+    assert lines[2].endswith("virtual minutes). No provider was called.")
+    assert not any("live:" in line or "real minutes" in line for line in lines)
+
+
+def test_a_live_report_says_it_is_live_and_nothing_in_it_says_offline():
+    report = summarise(simulate(small()))  # the figures don't matter here: only the labels
+    text = render_markdown(report, live=True)
+    lines = text.splitlines()
+    assert lines[0] == "# M3-09 load test (live: the provider's API, measured latency, real time)"
+    assert lines[2].endswith("real minutes). The calls went to the provider.")
+    for wrong in ("offline", "fake model", "modelled latency", "virtual", "No provider was called"):
+        assert wrong not in text
+
+
+def test_the_renderer_has_no_default_mode():
+    with pytest.raises(TypeError):
+        render_markdown(summarise(simulate(small())))  # type: ignore[call-arg]
+
+
+def test_the_simulate_command_prints_the_offline_label(capsys):
+    assert main(["simulate", "--minutes", "1", "--turns-per-minute", "4"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("# M3-09 load test (offline: fake model")
+    assert "No provider was called." in out
 
 
 def test_the_daily_cap_is_projected_from_requests_per_turn_not_burned():

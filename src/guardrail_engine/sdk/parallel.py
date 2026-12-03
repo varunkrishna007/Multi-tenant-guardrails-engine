@@ -140,7 +140,12 @@ class GuardedPlan(Generic[T]):
 
 
 async def plan_with_input_guard(
-    guard: Guard, content: str, ctx: GuardContext, planner: Planner[T]
+    guard: Guard,
+    content: str,
+    ctx: GuardContext,
+    planner: Planner[T],
+    *,
+    typed_by_user: bool = False,
 ) -> GuardedPlan[T]:
     """Run the input guard on ``content`` and ``planner`` concurrently.
 
@@ -154,7 +159,7 @@ async def plan_with_input_guard(
     The planner, if a function, receives the :class:`InputGate`, so tools it runs while
     planning go through :meth:`InputGate.execute` (PF-9). Cancelling this call cancels both
     tasks."""
-    gate = guard.start_input_guard(content, ctx)
+    gate = guard.start_input_guard(content, ctx, typed_by_user=typed_by_user)
     plan_task: asyncio.Future[T] | None = None
     try:
         plan_task = asyncio.ensure_future(_start(planner, gate))

@@ -10,8 +10,9 @@ from datetime import timedelta
 import httpx
 import jwt
 import pytest
-from admin_fixtures import ALPHA, BETA, Admin, bundle, rule
+from admin_fixtures import ALPHA, BETA, Admin, bundle, profile, rule
 from cryptography.hazmat.primitives.asymmetric import rsa
+from test_m8_06_publish import counting, doc
 
 from guardrail_engine.admin.adapters.fastapi_app import create_admin_app
 from guardrail_engine.admin.approvals import APPROVAL_TTL
@@ -341,3 +342,100 @@ async def test_the_list_is_the_tenants_own(client, key):
 async def test_a_bad_list_query_is_a_400(client, key, query, code):
     r = await listing(client, key, query)
     assert (r.status_code, r.json()["error"]["code"]) == (400, code)
+
+
+async def test_a_rollback_that_adds_a_loosening_over_http(client, key, admin):
+    """M8-06: the route takes ``approval_id``, and says what to ask for."""
+    counting(admin)
+    tools = profile(ALPHA).tools.values()
+
+    def tier(name):
+        attributes = TenantAttributes(tenant_id=ALPHA, tier=name)
+        return TenantProfile.build(attributes, "insurance", tools, slug="alpha")
+
+    admin.tenants._profiles[ALPHA] = tier("standard")  # while the tenant takes one person
+    loose = doc(
+        {"wide": {"loosens": {"tools": ["cms.search"]}}}, agents={"ag_wideagent001": "wide"}
+    )
+    admins = {**headers(key, "guardrail_admin"), **JSON}
+    etag = None
+    for document in (doc(), loose, doc()):
+        saved = await client.put(
+            BASE.format(ALPHA) + "/draft", content=json.dumps(document),
+            headers={**admins, **({"If-Match": etag} if etag else {})},
+        )  # fmt: skip
+        assert saved.status_code in (200, 201), saved.text
+        etag = saved.headers["etag"]
+        done = await publish(client, key, etag)
+        assert done.status_code == 201, done.text
+        if done.json()["state"] != "active":
+            promoted = await client.post(BASE.format(ALPHA) + "/candidate/promote", headers=admins)
+            assert promoted.status_code == 200, promoted.text
+    admin.tenants._profiles[ALPHA] = tier("regulated")
+
+    async def roll(content=b""):
+        url = BASE.format(ALPHA) + "/versions/2/rollback"
+        return await client.post(url, content=content, headers=admins)
+
+    refused = await roll()
+    assert (refused.status_code, refused.json()["error"]["code"]) == (409, "approval_required")
+    assert '{"action": "rollback"}' in refused.json()["error"]["message"]
+    odd = await roll(b'{"force": true}')
+    assert (odd.status_code, odd.json()["error"]["code"]) == (422, "invalid_draft")
+    large = await roll(b" " * 5000)
+    assert large.status_code == 413
+
+    asked = await request(client, key, etag, {"action": "rollback", "version": 2})
+    assert asked.status_code == 201, asked.text
+    assert (asked.json()["action"], asked.json()["version"]) == ("rollback", 2)
+    assert (await approve(client, key, asked.json()["id"], sub="bob")).status_code == 200
+    done = await roll(json.dumps({"approval_id": asked.json()["id"]}).encode())
+    assert (done.status_code, done.json()["version"]) == (200, 2), done.text
+
+
+async def test_raising_the_share_of_a_candidate_published_without_an_approval_over_http(
+    client, key, admin
+):
+    """M8-06: the route takes ``approval_id``, and says what to ask for."""
+    admin.tenants._profiles[ALPHA] = TenantProfile.build(
+        TenantAttributes(tenant_id=ALPHA), "insurance", slug="alpha"
+    )
+    etag = await put_draft(client, key)
+    assert (await publish(client, key, etag)).status_code == 201  # v1, while one person does
+    etag = await put_draft(client, key, "r2", if_match=etag)
+    body = json.dumps({"mode": "enforce", "rollout_percent": 10})
+    candidate = await client.post(
+        BASE.format(ALPHA) + "/draft/publish", content=body,
+        headers={**headers(key, "guardrail_admin"), **JSON, "If-Match": etag},
+    )  # fmt: skip
+    assert candidate.json()["state"] == "candidate"
+    admin.tenants._profiles[ALPHA] = TenantProfile.build(
+        TenantAttributes(tenant_id=ALPHA, tier="regulated"), "insurance", slug="alpha"
+    )
+
+    async def raise_to(percent, **more):
+        return await client.patch(
+            BASE.format(ALPHA) + "/candidate",
+            content=json.dumps({"rollout_percent": percent, **more}),
+            headers={**headers(key, "guardrail_admin"), **JSON},
+        )
+
+    refused = await raise_to(50)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (409, "approval_required")
+    assert '{"action": "promote"}' in refused.json()["error"]["message"]
+    assert (await raise_to(5)).json()["rollout_percent"] == 5  # lowering takes one person
+    odd = await raise_to(50, approval_id="not-one")
+    assert (odd.status_code, odd.json()["error"]["code"]) == (422, "invalid_draft")
+    extra = await raise_to(50, force=True)
+    assert extra.status_code == 422
+
+    asked = await request(client, key, etag, {"action": "promote"})
+    assert asked.status_code == 201, asked.text
+    approval_id = asked.json()["id"]
+    pending = await raise_to(50, approval_id=approval_id)
+    assert (pending.status_code, pending.json()["error"]["code"]) == (409, "approval_pending")
+    assert (await approve(client, key, approval_id, sub="bob")).status_code == 200
+    done = await raise_to(50, approval_id=approval_id)
+    assert (done.status_code, done.json()["rollout_percent"]) == (200, 50), done.text
+    again = await raise_to(80, approval_id=approval_id)
+    assert (again.status_code, again.json()["error"]["code"]) == (409, "approval_used")

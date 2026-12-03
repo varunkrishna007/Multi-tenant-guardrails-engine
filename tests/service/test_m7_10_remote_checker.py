@@ -552,14 +552,33 @@ async def test_any_exception_while_reading_the_answer_is_guard_unreachable():
 
 
 def test_the_credential_variables_are_the_ones_the_engine_reads():
-    from guardrail_engine.engine.factory import API_KEY_ENV, PG_DSN_ENV, PG_OPERATOR_DSN_ENV
+    from guardrail_engine.engine.factory import (
+        API_KEY_ENV,
+        PG_DSN_ENV,
+        PG_OPERATOR_DSN_ENV,
+        RUN_PAYEE_KEY_ENV,
+        SHARED_STORE_URL_ENV,
+    )
     from guardrail_engine.sdk.adapters.remote import CREDENTIAL_VARIABLES
 
-    assert set(CREDENTIAL_VARIABLES) == {API_KEY_ENV, PG_DSN_ENV, PG_OPERATOR_DSN_ENV}
+    assert set(CREDENTIAL_VARIABLES) == {
+        API_KEY_ENV,
+        PG_DSN_ENV,
+        PG_OPERATOR_DSN_ENV,
+        SHARED_STORE_URL_ENV,
+        RUN_PAYEE_KEY_ENV,
+    }
 
 
 @pytest.mark.parametrize(
-    "name", ["GEMINI_API_KEY", "GUARDRAIL_PG_DSN", "GUARDRAIL_PG_OPERATOR_DSN", "GEMINI_KEY_ACME"]
+    "name",
+    [
+        "GEMINI_API_KEY",
+        "GUARDRAIL_PG_DSN",
+        "GUARDRAIL_PG_OPERATOR_DSN",
+        "GUARDRAIL_SHARED_STORE_URL",
+        "GEMINI_KEY_ACME",
+    ],
 )
 def test_remote_mode_refuses_a_runtime_that_holds_a_key_or_a_dsn(name):
     from guardrail_engine.sdk.adapters.remote import CredentialsInRuntimeError
@@ -611,3 +630,10 @@ def test_a_deployments_own_key_variable_names_can_be_listed():
     with pytest.raises(CredentialsInRuntimeError) as raised:
         connect("http://guard.test", environ=env, extra_credential_variables=["ACME_GEMINI_SECRET"])
     assert "ACME_GEMINI_SECRET" in str(raised.value) and "sentinel" not in str(raised.value)
+
+
+def test_the_default_client_ignores_proxy_settings_over_plain_http():
+    from guardrail_engine.sdk.adapters.remote import RemoteChecker
+
+    assert RemoteChecker("http://127.0.0.1:1")._client.trust_env is False
+    assert RemoteChecker("https://guard.example.com")._client.trust_env is True

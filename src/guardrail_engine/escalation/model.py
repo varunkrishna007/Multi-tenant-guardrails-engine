@@ -68,15 +68,24 @@ RETENTION_MODES: Final = (RETENTION_AFTER_RESOLUTION, RETENTION_FROM_CREATION)
 
 
 def item_id_for(
-    tenant_id: str, request_id: str, guard_point: str, content_sha256: str | None = None
+    tenant_id: str,
+    request_id: str,
+    guard_point: str,
+    content_sha256: str | None = None,
+    agent_id: str | None = None,
 ) -> str:
     """A stable id: the same check routed twice (a retry with the same request id **and the same
     content**) is one item, and one webhook (the outbox keeps it by this key). The content hash is
     part of the id: a caller that reuses a request id for different content gets a second
-    item, not a silently lost one."""
-    digest = hashlib.sha256(
-        f"{tenant_id}\x00{request_id}\x00{guard_point}\x00{content_sha256 or ''}".encode()
-    ).hexdigest()
+    item, not a silently lost one.
+
+    So does the **agent** (M8-04): two of a tenant's agents that send the same content under one
+    request id are two items, each naming its own. With no agent the id is what it was before
+    there were agents."""
+    key = f"{tenant_id}\x00{request_id}\x00{guard_point}\x00{content_sha256 or ''}"
+    if agent_id is not None:
+        key += f"\x00{agent_id}"
+    digest = hashlib.sha256(key.encode()).hexdigest()
     return ITEM_ID_PREFIX + digest[:24]
 
 
@@ -129,6 +138,8 @@ class EscalationItem:
     """M7-08: for an escalation caused by a provider refusal, the keys of the escalate-only rules
     at that guard point: what the content might have been about. Nothing fired (``rules`` is
     empty): the provider refused to judge it. Keys only, never a score or the provider's text."""
+    agent_id: str | None = None
+    """M8-04: the agent the check's verified context named, or None."""
     seq: int = 0
     """The store's insertion order: the pagination cursor. Set by the store."""
     status: str = STATUS_OPEN
@@ -272,6 +283,11 @@ class OperatorResolutionError(EscalationError):
 
 class AlreadyResolvedError(EscalationError):
     """The item was resolved already (HTTP 409)."""
+
+
+class RunReportFailedError(EscalationError):
+    """A resolution sent again couldn't be told to its run (HTTP 503 ``run_report_failed``).
+    The decision stands; send it again."""
 
 
 class SelfResolutionError(EscalationError):

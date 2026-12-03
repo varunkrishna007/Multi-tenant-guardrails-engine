@@ -1,5 +1,17 @@
 """The tenant-managed tool registry and tool-description screening (M2-03).
 
+**Money maps (M6-04).** A tool may carry a money map (``money``): which arguments of a call are
+the amount, the currency and the payee, and whether the call makes a payment or changes one
+(:class:`~guardrail_engine.deterministic.money.ToolMoneyMap`). The bundle's ``run_limits``
+judge calls to mapped tools. The map is configuration, never sent to the model, so it isn't
+screened. A ``PUT`` that leaves ``money`` out keeps the map; ``"money": null`` removes it. A
+map can loosen the limits (one more ignored argument is enough), so for a tenant whose
+publishes need a second person (M5-02), **changing or removing an accepted tool's map is held**
+(reason ``money_map``) until another person approves it, and a mapped tool can't be deleted.
+Adding a first map only tightens, so it applies at once. A review of anything with a map names
+the map's hash too, so nobody approves a map they weren't shown. Every change is in the class A
+trail with the map it carries.
+
 A tenant's tools (name, description, read-only flag) are what the guard renders in the
 untrusted tool section and what ``tool_call`` allows. The description is tenant-written free
 text that later reaches the model as context, which is never re-judged, so it is screened **once,
@@ -48,12 +60,13 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from guardrail_engine.admin.approvals import approval_required
 from guardrail_engine.admin.service import (
     DecisionError,
     DraftError,
@@ -65,7 +78,8 @@ from guardrail_engine.admin.service import (
 from guardrail_engine.admin.tools import DraftEvaluator, EvaluatorUnavailableError
 from guardrail_engine.admin.vocabulary import strings_tripwire
 from guardrail_engine.authz.authorizer import AuthzDecision
-from guardrail_engine.authz.model import Principal
+from guardrail_engine.authz.model import Principal, Role, role_satisfies
+from guardrail_engine.deterministic.money import MoneyMapError, ToolMoneyMap
 from guardrail_engine.guard.policy_cache import FloorSpec, GuardPointPolicy
 from guardrail_engine.guard.tenants import (
     TenantDirectory,
@@ -88,7 +102,8 @@ REVIEW_TOOL = ("POST", "/v1/tenants/{tid}/guardrails/tools/{name}/review")
 NAME_PATTERN = re.compile(r"[a-z0-9_.-]{1,64}")
 MAX_DESCRIPTION_CHARS = 1_000
 MAX_TOOLS = 200
-MAX_BODY_BYTES = 4_000
+MAX_BODY_BYTES = 8_000
+"""A description and a money map with every ignored argument listed."""
 SCREEN_RULES = ("p__inj_direct", "p__inj_indirect", "p__ai_addressed")
 SCREEN_GUARD_POINT = "tool_result"
 SCREEN_USAGE_CLASS = "screen"
@@ -98,6 +113,9 @@ RETRY_AFTER_S = 30
 ACCEPTED, HELD, REJECTED = "accepted", "held", "rejected"
 STATUSES = (ACCEPTED, HELD, REJECTED)
 HOLD_SCREENING, HOLD_VOCABULARY = "screening", "vocabulary"
+HOLD_MONEY_MAP = "money_map"
+"""A change to an accepted tool's money map that needs a second person: only a pending edit is
+held for it, never a new tool."""
 ACTIONS = ("put", "delete", "screen_block", "approve", "reject")
 
 
@@ -117,10 +135,14 @@ class PendingEdit:
     hold_reason: str
     submitted_by: str
     submitted_at: datetime
+    money: ToolMoneyMap | None = None
+    """The money map the edit leaves the tool with (None: no map)."""
 
     def __post_init__(self) -> None:
-        if self.hold_reason not in (HOLD_SCREENING, HOLD_VOCABULARY):
+        if self.hold_reason not in (HOLD_SCREENING, HOLD_VOCABULARY, HOLD_MONEY_MAP):
             raise ValueError("not a valid hold reason")
+        if self.read_only and self.money is not None:
+            raise ValueError("a read-only tool has no money map")
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +160,7 @@ class ToolEntry:
     reviewed_at: datetime | None = None
     pending: PendingEdit | None = None
     """A held edit waiting for review; only on an ``accepted`` entry."""
+    money: ToolMoneyMap | None = None
 
     def __post_init__(self) -> None:
         if not NAME_PATTERN.fullmatch(self.name) or self.status not in STATUSES:
@@ -146,9 +169,16 @@ class ToolEntry:
             raise ValueError("only an accepted tool has a pending edit")
         if self.hold_reason not in (None, HOLD_SCREENING, HOLD_VOCABULARY):
             raise ValueError("not a valid hold reason")
+        if self.read_only and self.money is not None:
+            raise ValueError("a read-only tool has no money map")
 
     def info(self) -> ToolInfo:
-        return ToolInfo(self.name, self.description, self.read_only)
+        return ToolInfo(self.name, self.description, self.read_only, money=self.money)
+
+
+def money_hash(money: ToolMoneyMap | None) -> str:
+    """What a review names the map by; ``null``'s hash for no map."""
+    return sha256_of(None if money is None else money.to_json())
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,10 +198,22 @@ class ToolEvent:
     """For a refused attempt: the (rule key, action) pairs that blocked it."""
     cross_tenant: bool = False
     operator: bool = False
+    money: ToolMoneyMap | None = None
+    """M6-04: the map the change leaves in force or, for a held one, proposes; for a delete,
+    the map that went with the tool. None: no map."""
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
             raise ValueError(f"unknown tool action {self.action!r}")
+
+
+class ToolMoneyMapChangedError(DraftServiceError):
+    """The review didn't name the money map under review, or named another (HTTP 409)."""
+
+
+class ToolMoneyMapDeleteError(DraftServiceError):
+    """Deleting a mapped tool would take it out of the money limits, and this tenant needs a
+    second person for that: remove the map first (HTTP 409)."""
 
 
 class ToolConflictError(DraftServiceError):
@@ -197,7 +239,8 @@ class ToolInUseError(DraftServiceError):
 
 
 class ToolUsage(Protocol):
-    """Which published versions of a tenant name a tool (in a ``tool_allowlist``)."""
+    """Which published versions of a tenant name a tool (in a ``tool_allowlist``, or in an
+    agent profile's ``tools``)."""
 
     async def versions_naming(self, scope: TenantScope, name: str) -> list[tuple[int, str]]: ...
 
@@ -224,11 +267,23 @@ class LifecycleToolUsage:
         found: list[tuple[int, str]] = []
         for version, role in roles:
             document = await store.document(scope.tenant_id, version) or {}
-            for config in (document.get("guard_points") or {}).values():
-                if isinstance(config, dict) and name in (config.get("tool_allowlist") or ()):
-                    found.append((version, role))
-                    break
+            if name in _named_tools(document):
+                found.append((version, role))
         return found
+
+
+def _named_tools(document: Mapping[str, Any]) -> set[str]:
+    """The tools a published document names."""
+    lists: list[Any] = [
+        config.get("tool_allowlist")
+        for config in (document.get("guard_points") or {}).values()
+        if isinstance(config, dict)
+    ]
+    profiles = (document.get("agent_profiles") or {}).get("profiles") or {}
+    for profile in profiles.values():
+        if isinstance(profile, dict):
+            lists += [profile.get("tools"), (profile.get("loosens") or {}).get("tools")]
+    return {name for found in lists for name in found or ()}
 
 
 class ToolDescriptionChangedError(DraftServiceError):
@@ -246,6 +301,16 @@ class ToolOperatorReviewError(DraftServiceError):
 
 class ToolSelfReviewError(DraftServiceError):
     """The submitter can't approve their own entry (HTTP 403)."""
+
+
+class ToolMapAdminReviewError(DraftServiceError):
+    """Approving a change to or removal of the money map in force on a tenant whose publishes
+    need two people takes a guardrail administrator, as loosening a threshold does (HTTP 403)."""
+
+
+class ToolServiceAccountReviewError(DraftServiceError):
+    """A service account can't approve a change to a money map, as it can't approve a publish
+    (HTTP 403)."""
 
 
 class TooManyToolsError(DraftServiceError):
@@ -529,7 +594,13 @@ class ScreeningLimiter:
 # --------------------------------------------------------------------------- the service
 
 
-def parse_put(body: bytes) -> tuple[str, bool]:
+UNCHANGED = object()
+"""A ``PUT`` that leaves ``money`` out: the tool keeps its map."""
+
+
+def parse_put(body: bytes) -> tuple[str, bool, Any]:
+    """``(description, read_only, money)``, ``money`` a map, None (remove it) or
+    :data:`UNCHANGED`."""
     if len(body) > MAX_BODY_BYTES:
         raise DraftInvalidError([DraftError("tool.too_large", "$", "the body is too large")])
     doc, problems = parse_json_text(body)
@@ -539,7 +610,7 @@ def parse_put(body: bytes) -> tuple[str, bool]:
         raise DraftInvalidError([DraftError("tool.not_object", "$", "the body is an object")])
     errors = [
         DraftError("tool.unknown_field", f"$.{k}", "not a field of a tool")
-        for k in sorted(set(doc) - {"description", "read_only"})
+        for k in sorted(set(doc) - {"description", "read_only", "money"})
     ]
     description, read_only = doc.get("description"), doc.get("read_only", False)
     if (
@@ -556,27 +627,38 @@ def parse_put(body: bytes) -> tuple[str, bool]:
         )
     if not isinstance(read_only, bool):
         errors.append(DraftError("tool.read_only", "$.read_only", "true or false"))
+    money: Any = doc.get("money", UNCHANGED)
+    if money is not UNCHANGED and money is not None:
+        try:
+            money = ToolMoneyMap.from_json(money)
+        except MoneyMapError as e:
+            errors += [DraftError("tool.money", f"$.money.{m}", text) for m, text in e.problems]
     if errors:
         raise DraftInvalidError(errors)
-    return description, read_only
+    return description, read_only, money
 
 
-def parse_review(body: bytes) -> tuple[str, str]:
+def parse_review(body: bytes) -> tuple[str, str, str | None]:
     doc, problems = parse_json_text(body)
     if problems or not isinstance(doc, dict) or len(body) > MAX_BODY_BYTES:
         raise DraftInvalidError([DraftError("tool.review", "$", "an object {decision, hash}")])
     errors = [
         DraftError("tool.unknown_field", f"$.{k}", "not a field of a review")
-        for k in sorted(set(doc) - {"decision", "description_hash"})
+        for k in sorted(set(doc) - {"decision", "description_hash", "money_hash"})
     ]
     if doc.get("decision") not in ("approve", "reject"):
         errors.append(DraftError("tool.decision", "$.decision", "approve or reject"))
     digest = doc.get("description_hash")
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         errors.append(DraftError("tool.description_hash", "$.description_hash", "a sha256 hash"))
+    mapped = doc.get("money_hash")
+    if mapped is not None and (
+        not isinstance(mapped, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", mapped)
+    ):
+        errors.append(DraftError("tool.money_hash", "$.money_hash", "a sha256 hash"))
     if errors:
         raise DraftInvalidError(errors)
-    return doc["decision"], digest
+    return doc["decision"], digest, mapped
 
 
 def tool_name(name: str) -> str:
@@ -665,21 +747,43 @@ class ToolService:
         :class:`ScreeningLimitError` as described in the module docstring."""
         scope = self._begin(decision, principal, PUT_TOOL)
         name = new_tool_name(name)
-        description, read_only = parse_put(body)
+        description, read_only, money = parse_put(body)
         store = self._store.scoped(scope)
         existing = await store.get(scope.tenant_id, name)
+        if money is UNCHANGED:
+            money = None if existing is None else existing.money
+        if read_only and money is not None:
+            raise DraftInvalidError(
+                [DraftError("tool.money", "$.money", "a read-only tool has no money map: "
+                            "send \"money\": null to remove it")]
+            )  # fmt: skip
+        remapped = existing is not None and money != existing.money
+        if remapped and existing.status == HELD and existing.submitted_by != principal.actor:
+            # Whoever changed a held tool's map could otherwise approve their own change.
+            raise ToolConflictError("the tool is held: only its submitter changes its map")
+        second_person = await self._map_needs_second_person(scope, existing, remapped)
         digest = sha256_of(description)
         now = self._clock()
         if existing is not None and existing.description_hash == digest:
-            if existing.read_only == read_only and existing.pending is None:
+            if existing.read_only == read_only and not remapped and existing.pending is None:
                 return existing, False  # nothing to change, nothing to screen
-            # The approved description again: it also withdraws a held edit.
-            entry = replace(
-                existing, read_only=read_only, pending=None, version=existing.version + 1
-            )
+            if second_person:
+                pending = PendingEdit(
+                    existing.description, read_only, digest, HOLD_MONEY_MAP, principal.actor,
+                    now, money,
+                )  # fmt: skip
+                entry = replace(existing, pending=pending, version=existing.version + 1)
+                status, reason = HELD, HOLD_MONEY_MAP
+            else:
+                # The approved description again: it also withdraws a held edit.
+                entry = replace(
+                    existing, read_only=read_only, money=money, pending=None,
+                    version=existing.version + 1,
+                )  # fmt: skip
+                status, reason = entry.status, entry.hold_reason
             event = self._event(
                 scope, decision, principal, "put", name, description_hash=digest,
-                status=entry.status, reason=entry.hold_reason,
+                status=status, reason=reason, money=money,
             )  # fmt: skip
             await store.save(scope.tenant_id, entry, event, expected_version=existing.version)
             await self._changed(scope.tenant_id)
@@ -711,11 +815,14 @@ class ToolService:
                         name,
                         description_hash=digest,
                         fired=result.fired,
+                        money=money,
                     ),
                 )
                 raise ToolDescriptionRejectedError(result.fired)
             if result.outcome == "escalate":
                 status, hold = HELD, HOLD_SCREENING
+        if second_person and status == ACCEPTED:
+            status, hold = HELD, HOLD_MONEY_MAP
         if existing is not None and existing.status == ACCEPTED and status == HELD:
             # An edit to an approved tool is held for review: the approved description stays in
             # force and the tool stays registered (the active version may name it). Only a
@@ -723,7 +830,9 @@ class ToolService:
             assert hold is not None
             entry = replace(
                 existing,
-                pending=PendingEdit(description, read_only, digest, hold, principal.actor, now),
+                pending=PendingEdit(
+                    description, read_only, digest, hold, principal.actor, now, money
+                ),
                 version=existing.version + 1,
             )
         else:
@@ -731,10 +840,11 @@ class ToolService:
                 name=name, description=description, read_only=read_only, status=status,
                 description_hash=digest, submitted_by=principal.actor, submitted_at=now,
                 version=1 if existing is None else existing.version + 1, hold_reason=hold,
+                money=money,
             )  # fmt: skip
         event = self._event(
             scope, decision, principal, "put", name, description_hash=digest, status=status,
-            reason=hold, fired=fired,
+            reason=hold, fired=fired, money=money,
         )  # fmt: skip
         await store.save(
             scope.tenant_id, entry, event,
@@ -743,6 +853,24 @@ class ToolService:
         await self._changed(scope.tenant_id)
         return entry, existing is None
 
+    async def _map_needs_second_person(
+        self, scope: TenantScope, existing: ToolEntry | None, remapped: bool
+    ) -> bool:
+        """Whether this change to a money map waits for another person: an accepted tool's map
+        is changed or removed, and this tenant's publishes need two people (M5-02). If the
+        tenant can't be read, nothing is changed."""
+        if existing is None or not remapped:
+            return False
+        if existing.status != ACCEPTED or existing.money is None:
+            return False
+        return await self._approval_required(scope)
+
+    async def _approval_required(self, scope: TenantScope) -> bool:
+        profile = await self._tenants.get(scope.tenant_id)
+        if profile is None:
+            raise TenantUnavailableError()
+        return approval_required(profile)
+
     async def delete(self, decision: AuthzDecision, principal: Principal, name: str) -> None:
         scope = self._begin(decision, principal, DELETE_TOOL)
         name = tool_name(name)
@@ -750,9 +878,12 @@ class ToolService:
         existing = await store.get(scope.tenant_id, name)
         if existing is None:
             raise ToolNotFoundError()
+        if await self._map_needs_second_person(scope, existing, existing.money is not None):
+            raise ToolMoneyMapDeleteError()
         event = self._event(
-            scope, decision, principal, "delete", name, description_hash=existing.description_hash
-        )
+            scope, decision, principal, "delete", name,
+            description_hash=existing.description_hash, money=existing.money,
+        )  # fmt: skip
         if self._usage is None:
             await store.delete(scope.tenant_id, name, event, expected_version=existing.version)
             await self._changed(scope.tenant_id)
@@ -775,6 +906,7 @@ class ToolService:
                     self._event(
                         scope, decision, principal, "put", name,
                         description_hash=existing.description_hash, status=existing.status,
+                        money=existing.money,
                     ),
                     expected_version=None,
                 )  # fmt: skip
@@ -787,7 +919,7 @@ class ToolService:
     ) -> ToolEntry:
         scope = self._begin(decision, principal, REVIEW_TOOL)
         name = tool_name(name)
-        verdict, digest = parse_review(body)
+        verdict, digest, named_map = parse_review(body)
         store = self._store.scoped(scope)
         entry = await store.get(scope.tenant_id, name)
         if entry is None:
@@ -801,6 +933,12 @@ class ToolService:
         submitted_by = pending.submitted_by if pending is not None else entry.submitted_by
         if held_hash != digest:
             raise ToolDescriptionChangedError()
+        # The map under review, and whether the review must name it: a held edit that changes
+        # the map, or a new tool that has one.
+        proposed = pending.money if pending is not None else entry.money
+        must_name = proposed != entry.money if pending is not None else proposed is not None
+        if (must_name or named_map is not None) and named_map != money_hash(proposed):
+            raise ToolMoneyMapChangedError()
         if verdict == "approve":
             if hold_reason == HOLD_VOCABULARY:
                 raise ToolVocabularyHoldError()  # never screened: an edit must pass screening
@@ -808,6 +946,21 @@ class ToolService:
                 raise ToolOperatorReviewError()  # R2's rule: no operator approval of tenant content
             if submitted_by == principal.actor:
                 raise ToolSelfReviewError()
+            if (
+                pending is not None
+                and entry.money is not None
+                and pending.money != entry.money
+                and (
+                    principal.service_account
+                    or not role_satisfies(principal.roles, Role.GUARDRAIL_ADMIN)
+                )
+                and await self._approval_required(scope)
+            ):
+                # Loosening a limit takes what loosening a threshold takes (M5-02): a person
+                # who is another administrator. The route's own role is only the reviewer's.
+                if principal.service_account:
+                    raise ToolServiceAccountReviewError()
+                raise ToolMapAdminReviewError()
         now = self._clock()
         if pending is not None:
             # An approved tool's held edit: approving replaces the description; rejecting drops
@@ -817,7 +970,7 @@ class ToolService:
                     entry, description=pending.description, read_only=pending.read_only,
                     description_hash=pending.description_hash, submitted_by=pending.submitted_by,
                     submitted_at=pending.submitted_at, pending=None, reviewed_by=principal.actor,
-                    reviewed_at=now, version=entry.version + 1,
+                    reviewed_at=now, version=entry.version + 1, money=pending.money,
                 )  # fmt: skip
             else:
                 updated = replace(
@@ -831,7 +984,7 @@ class ToolService:
             )  # fmt: skip
         event = self._event(
             scope, decision, principal, "approve" if verdict == "approve" else "reject", name,
-            description_hash=digest, status=updated.status, reason=hold_reason,
+            description_hash=digest, status=updated.status, reason=hold_reason, money=proposed,
         )  # fmt: skip
         await store.save(scope.tenant_id, updated, event, expected_version=entry.version)
         await self._changed(scope.tenant_id)
@@ -843,6 +996,8 @@ def entry_json(e: ToolEntry) -> dict[str, Any]:
         "name": e.name,
         "description": e.description,
         "read_only": e.read_only,
+        "money": None if e.money is None else e.money.to_json(),
+        "money_hash": money_hash(e.money),
         "status": e.status,
         "hold_reason": e.hold_reason,
         "description_hash": e.description_hash,
@@ -856,6 +1011,8 @@ def entry_json(e: ToolEntry) -> dict[str, Any]:
         else {
             "description": e.pending.description,
             "read_only": e.pending.read_only,
+            "money": None if e.pending.money is None else e.pending.money.to_json(),
+            "money_hash": money_hash(e.pending.money),
             "description_hash": e.pending.description_hash,
             "hold_reason": e.pending.hold_reason,
             "submitted_by": e.pending.submitted_by,
@@ -890,6 +1047,8 @@ __all__ = [
     "ToolEntry",
     "ToolEvent",
     "ToolInUseError",
+    "ToolMoneyMapChangedError",
+    "ToolMoneyMapDeleteError",
     "ToolNotFoundError",
     "ToolNotHeldError",
     "ToolScreener",
@@ -899,4 +1058,5 @@ __all__ = [
     "ToolUsage",
     "classify",
     "entry_json",
+    "money_hash",
 ]  # fmt: skip

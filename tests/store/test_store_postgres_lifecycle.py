@@ -229,6 +229,25 @@ async def test_one_tenants_lifecycle_is_invisible_to_another_and_a_scope_cannot_
             assert await conn.fetch(f"SELECT * FROM {table} WHERE true OR $1 = $1", ALPHA) == []
 
 
+async def test_a_publish_keeps_which_rules_no_agent_would_be_asked(a):
+    """M8-06: the soak reads this back from the audit."""
+    from test_m8_06_publish import counting
+
+    counting(a)
+    document = bundle(ALPHA, rules=[rule("p", mode="shadow")])
+    document["schema_version"] = 3
+    own = rule("q", mode="shadow")
+    document["agent_profiles"] = {
+        "unlisted_agents": "tenant_policy",
+        "profiles": {"asked": {"rules": [own]}, "idle": {"rules": [{**own, "id": "z"}]}},
+        "agents": {"ag_claims0001": "asked"},
+    }
+    await save(a, document)
+    await publish(a)
+    [event] = await view(a).events(ALPHA)
+    assert [(r.id, r.idle) for r in event.rules] == [("p", False), ("q", False), ("z", True)]
+
+
 async def test_the_audit_table_is_append_only_even_for_the_owner(a, app_pool, pg_pool):
     await save(a, bundle(ALPHA))
     await publish(a)
@@ -378,7 +397,7 @@ async def test_the_operator_role_can_read_every_tenant_table_and_the_app_role_no
 # ---------------------------------------------------------------------------- the catalog (M2-03)
 
 
-async def test_the_catalog_reference_count_and_removal_on_postgres(a, operator_pool):
+async def test_the_catalog_reference_count_and_removal_on_postgres(a, operator_pool, pg_pool):
     from test_catalog import REFUNDS
 
     from guardrail_engine.admin.catalog import CatalogAdmin, CatalogItemInUseError
@@ -397,6 +416,21 @@ async def test_the_catalog_reference_count_and_removal_on_postgres(a, operator_p
     assert await refs.count("domain/claims@1") == 2
     assert await refs.count("template:refunds@1") == 1
     assert await refs.count("template:refunds@2") == 0 and await refs.count("domain/claims@2") == 0
+    # a copy in an agent profile's rules is a use too (M8-06)
+    in_a_profile = {
+        "tenant_id": BETA,
+        "version": 1,
+        "extends": [],
+        "agent_profiles": {
+            "profiles": {"p": {"rules": [{"origin": "template:refunds@2"}]}, "q": {}}
+        },
+    }
+    await pg_pool.execute(
+        "INSERT INTO policy_bundle_versions (tenant_id, version, document, bundle_hash) "
+        "VALUES ($1, 1, $2, $3)",
+        BETA, json.dumps(in_a_profile), "sha256:" + "0" * 64,
+    )  # fmt: skip
+    assert await refs.count("template:refunds@2") == 1
     # The pack versions the active version and the candidate name (both claims@1 here)
     assert await refs.active_pack_refs() == frozenset({"domain/claims@1"})
     admin = CatalogAdmin(a.catalog, refs)
@@ -554,6 +588,58 @@ async def test_the_tool_audit_is_append_only_and_the_table_checks_hold(a, app_po
         ("tenant_tools", "DELETE"), ("tenant_tool_audit", "SELECT"),
         ("tenant_tool_audit", "INSERT"),
     }  # fmt: skip
+
+
+async def test_money_maps_round_trip_with_a_held_removal_and_their_audit(a, app_pool, pg_pool):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from guardrail_engine.admin.tool_registry import PendingEdit, ToolEntry, ToolEvent
+    from guardrail_engine.deterministic.money import ToolMoneyMap
+    from guardrail_engine.policy.canonical import sha256_of
+    from guardrail_engine.store.adapters.postgres import PostgresToolStore, apply_schema
+
+    store = PostgresToolStore(app_pool).scoped(issue_scope(ALPHA))
+    money = ToolMoneyMap.from_json(
+        {"effect": "payment", "amount": "amount", "currency": "EUR", "payee": "to",
+         "ignored": ["subject"]}
+    )  # fmt: skip
+    now = datetime.now(UTC)
+    digest = sha256_of("d")
+    entry = ToolEntry("pay.send", "d", False, "accepted", digest, "x", now, money=money)
+
+    def event(carried, **fields):
+        return ToolEvent(now, "x", ALPHA, "put", "pay.send", money=carried, **fields)
+
+    await store.save(ALPHA, entry, event(money), expected_version=None)
+    assert await store.get(ALPHA, "pay.send") == entry
+    # a held removal: the map stays in force, and the pending state has none
+    removal = PendingEdit("d", False, digest, "money_map", "y", now, None)
+    held = replace(entry, pending=removal, version=2)
+    await store.save(
+        ALPHA, held, event(None, status="held", reason="money_map"), expected_version=1
+    )
+    read = await store.get(ALPHA, "pay.send")
+    assert read == held and read.money == money and read.pending.money is None
+    # a held change carries the proposed map
+    looser = replace(money, ignored=frozenset({"subject", "fee"}))
+    changed = replace(held, pending=replace(removal, money=looser), version=3)
+    await store.save(ALPHA, changed, event(looser), expected_version=2)
+    assert (await store.list(ALPHA)) == [changed]
+    assert [e.money for e in await store.events(ALPHA)] == [money, None, looser]
+    await apply_schema(pg_pool)  # safe to run again, over rows that use the new columns
+    assert await store.get(ALPHA, "pay.send") == changed
+    for statement in (
+        "UPDATE tenant_tools SET read_only = true",
+        "UPDATE tenant_tools SET pending_read_only = true",
+        "UPDATE tenant_tools SET money = '[1]'::jsonb",
+        "UPDATE tenant_tools SET pending_money = '\"x\"'::jsonb",
+        "UPDATE tenant_tools SET hold_reason = 'money_map', status = 'held'",
+    ):
+        async with app_pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('app.tenant_id', $1, true)", ALPHA)
+            with pytest.raises(asyncpg.CheckViolationError):
+                await conn.execute(statement)
 
 
 # ---------------------------------------------------------------------------- floor upgrades

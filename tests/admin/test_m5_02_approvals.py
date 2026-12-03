@@ -110,11 +110,12 @@ async def rollback(a, version, principal=ALICE):
     return await a.publisher.rollback(d, principal, version)
 
 
-async def set_percent(a, percent, principal=ALICE):
+async def set_percent(a, percent, principal=ALICE, approval=None):
+    doc = {"rollout_percent": percent}
+    if approval is not None:
+        doc["approval_id"] = approval.id
     d = await decide(a, "PATCH", "/candidate", principal)
-    return await a.publisher.set_percent(
-        d, principal, json.dumps({"rollout_percent": percent}).encode()
-    )
+    return await a.publisher.set_percent(d, principal, json.dumps(doc).encode())
 
 
 async def events(a):

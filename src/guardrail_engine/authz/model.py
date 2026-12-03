@@ -84,6 +84,28 @@ ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint("PUT", f"{_T}/tools/{{name}}", Role.GUARDRAIL_ADMIN),
     Endpoint("DELETE", f"{_T}/tools/{{name}}", Role.GUARDRAIL_ADMIN),
     Endpoint("POST", f"{_T}/tools/{{name}}/review", Role.GUARDRAIL_REVIEWER),
+    # M8-04 step 5: a tenant's own agents. A change that waits for a second person is approved
+    # by another admin (M5-02's rules).
+    Endpoint("GET", f"{_T}/agents", Role.VIEWER),
+    Endpoint("POST", f"{_T}/agents", Role.GUARDRAIL_ADMIN),
+    Endpoint("GET", f"{_T}/agents/{{agent_id}}", Role.VIEWER),
+    Endpoint("POST", f"{_T}/agents/{{agent_id}}/enable", Role.GUARDRAIL_ADMIN),
+    Endpoint("POST", f"{_T}/agents/{{agent_id}}/disable", Role.GUARDRAIL_ADMIN),
+    Endpoint("POST", f"{_T}/agents/{{agent_id}}/sync", Role.GUARDRAIL_ADMIN),
+    Endpoint("PUT", f"{_T}/agents/{{agent_id}}/caller", Role.GUARDRAIL_ADMIN),
+    Endpoint("POST", f"{_T}/agents/{{agent_id}}/keys", Role.GUARDRAIL_ADMIN),
+    Endpoint("DELETE", f"{_T}/agents/{{agent_id}}/keys/{{thumbprint}}", Role.GUARDRAIL_ADMIN),
+    Endpoint("GET", f"{_T}/agent-changes", Role.VIEWER),
+    Endpoint("POST", f"{_T}/agent-changes/{{id}}/approve", Role.GUARDRAIL_ADMIN),
+    Endpoint("POST", f"{_T}/agent-changes/{{id}}/cancel", Role.GUARDRAIL_ADMIN),
+    # M6-04 step 4: the tenant's list of known payees. Adding one waits for a second admin where
+    # the tenant needs two (M5-02's rules).
+    Endpoint("GET", f"{_T}/known-payees", Role.VIEWER),
+    Endpoint("POST", f"{_T}/known-payees", Role.GUARDRAIL_ADMIN),
+    Endpoint("POST", f"{_T}/known-payees/{{id}}/approve", Role.GUARDRAIL_ADMIN),
+    Endpoint("DELETE", f"{_T}/known-payees/{{id}}", Role.GUARDRAIL_ADMIN),
+    # M6-04 step 5: when a tenant's windows for each end user are whole again.
+    Endpoint("GET", f"{_T}/run-store", Role.VIEWER),
     Endpoint("GET", f"{_T}/decisions", Role.AUDITOR),
     Endpoint("GET", f"{_T}/decisions/{{request_id}}/content", Role.AUDITOR),
     Endpoint("GET", f"{_T}/metrics", Role.VIEWER),

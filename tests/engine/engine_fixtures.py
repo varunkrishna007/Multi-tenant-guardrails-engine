@@ -36,7 +36,7 @@ LOCAL_URL = "http://127.0.0.1:9/v1beta"
 def settings(environment: str = "test", **sections: Any) -> EngineSettings:
     """Engine settings with the real floor file by absolute path, ``environment`` (default
     ``test``, so ``bootstrap_publish`` is allowed), and any sections given as mappings
-    merged over the defaults."""
+    merged over the defaults (a value that is no mapping replaces)."""
     data: dict[str, Any] = {
         "catalog": {"floor_files": [str(FLOOR_FILE)]},
         "environment": environment,
@@ -44,7 +44,7 @@ def settings(environment: str = "test", **sections: Any) -> EngineSettings:
         "signed_context": {"allow_v1_hmac": True},
     }
     for name, value in sections.items():
-        data[name] = {**data.get(name, {}), **value}
+        data[name] = {**data.get(name, {}), **value} if isinstance(value, dict) else value
     return EngineSettings.from_mapping(data)
 
 

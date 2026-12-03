@@ -6,12 +6,13 @@ without it.)"""
 import pytest
 from engine_fixtures import LocalDecisionsServer
 
-from guardrail_engine.engine import API_KEY_ENV, PG_DSN_ENV
+from guardrail_engine.engine import API_KEY_ENV, PG_DSN_ENV, SHARED_STORE_URL_ENV
+from guardrail_engine.engine.factory import RUN_PAYEE_KEY_ENV
 
 
 @pytest.fixture(autouse=True)
 def _no_secrets_or_proxies(monkeypatch):
-    for name in (API_KEY_ENV, PG_DSN_ENV):
+    for name in (API_KEY_ENV, PG_DSN_ENV, SHARED_STORE_URL_ENV, RUN_PAYEE_KEY_ENV):
         monkeypatch.delenv(name, raising=False)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.delenv(name, raising=False)

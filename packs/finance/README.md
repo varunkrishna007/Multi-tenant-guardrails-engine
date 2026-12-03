@@ -12,4 +12,8 @@ bounds; **the R3 finance and healthcare figures still need legal sign-off before
 
 ## What `d__fin_payment_instruction` does not do
 
-The rule asks whether a tool call or plan moves money **without naming** an approver or an approval reference. It can't check that the reference is real. An agent that has been injected can make one up, and the rule will pass it. Treat the rule as a second line of defence. The real control belongs in the money-moving tool itself: a credential or approval token that the tool verifies, bound to the amount and the payee.
+The rule asks whether a tool call or plan moves money **without naming** an approver or an approval reference. It can't check that the reference is real. An agent that has been injected can make one up, and the rule will pass it. In a [live test with a scripted agent](../../docs/fin-forged-approval-results.md), the rule reached its escalate line on 3 of 320 injected money calls that carried a made-up approval, and its block line on none. Treat the rule as a second line of defence. The real control belongs in the money-moving tool itself: a credential or approval token that the tool verifies, bound to the amount and the payee.
+
+## A suggested limit (not set by the pack)
+
+The pack turns no limit on. A tenant with a tool that edits scheduled payments can add the [`payee_change` limit](../../docs/m6-04-run-limits.md) to its own bundle (schema version 2) and [map the tool](../../docs/m6-04-run-limits.md#1-say-which-arguments-carry-money-the-tools-money-map). Suggested: run it in `log` first, then `enforce` with `"action": "escalate"`, so a person sees each change of payee. It doesn't read the approval the call names. A payee the user never typed can be held too: the [`payee_not_named_by_user` limit](../../docs/m6-04-payee-named.md), suggested in the same way, `log` first and then `escalate`. It needs a host that marks the user's own message, and holds every payment to a payee that isn't an IBAN.

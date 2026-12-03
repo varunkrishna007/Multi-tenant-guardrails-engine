@@ -15,7 +15,10 @@ One check, in order:
 3. **Policy.** The compiled questions and rules for ``(tenant, active version, guard point)``
    from the :class:`PolicyCache` (AC-C3), or the last-known-good version when the store is
    down or the active version fails verification. With neither: block,
-   ``policy_unavailable``, no model call.
+   ``policy_unavailable``, no model call. **When the deciding version has agent profiles**
+   (M8-06), the verified context's agent picks what is added to the tenant's deterministic
+   checks. A context that names no agent, or an unlisted agent the version blocks, is a
+   deterministic block with nothing about the content judged.
 4. **Deterministic checks** (M3-01, AC-G1; :mod:`guardrail_engine.guard.deterministic`),
    none of which depends on the model, in this order:
 
@@ -83,7 +86,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -99,8 +102,17 @@ from guardrail_engine.deterministic.identifiers import (
     NoOtherTenantIdentifiers,
     OtherTenantIdentifiers,
 )
+from guardrail_engine.deterministic.money import (
+    LimitHit,
+    MoneyEffect,
+    MoneyLimits,
+    limit_hit,
+    limit_hits,
+    merged,
+)
 from guardrail_engine.deterministic.regex import RegexEngine, default_regex_engine
-from guardrail_engine.deterministic.rules import DeterministicAction
+from guardrail_engine.deterministic.rules import RUN_STATE_RULE, DeterministicAction
+from guardrail_engine.deterministic.run_state import RunClaim
 from guardrail_engine.deterministic.secret_formats import (
     SECRET_BLOCK_GUARD_POINTS,
     SecretDetector,
@@ -114,6 +126,7 @@ from guardrail_engine.gateway.gateway import (
 )
 from guardrail_engine.gateway.sinks import (
     ALERT_REFUSAL_ESCALATIONS_CAPPED,
+    ALERT_RUN_RECORD_RESET,
     Alert,
     AlertSeverity,
     AlertSink,
@@ -126,6 +139,7 @@ from guardrail_engine.guard.deterministic import (
     CROSS_TENANT_GUARD_POINTS,
     MAX_STALE_S,
     CrossTenantScanner,
+    agent_refusal_hit,
     check_plan_allowlist,
     check_secrets,
     check_tool_allowlist,
@@ -138,6 +152,9 @@ from guardrail_engine.guard.deterministic import (
     size_limit_hit,
 )
 from guardrail_engine.guard.fusion import evaluate_answered, evaluate_failed, fuse
+from guardrail_engine.guard.known_payees import CachedKnownPayees
+from guardrail_engine.guard.money import deterministic_hits, money_call
+from guardrail_engine.guard.named_payees import payees_typed_in
 from guardrail_engine.guard.pii import DEFAULT_PII_DETECTOR, PiiDetector
 from guardrail_engine.guard.policy_cache import (
     DEFAULT_POINTER_TTL_S,
@@ -166,6 +183,7 @@ from guardrail_engine.guard.repeat import (
     RepeatConfig,
     RepeatSlot,
     counts_as_block,
+    made_by_profile_alone,
     repeat_hit,
 )
 from guardrail_engine.guard.request import CheckContext, context_item_problem
@@ -177,6 +195,7 @@ from guardrail_engine.guard.rollout import (
     CandidateSource,
     Rollout,
 )
+from guardrail_engine.guard.run_ledger import RunLedger, Ticket
 from guardrail_engine.guard.shadow import ShadowSink, observe
 from guardrail_engine.guard.telemetry import (
     cancelled_attributes,
@@ -392,6 +411,17 @@ class _Run:
         self.held_content: str | None = None
         """The post-redaction content the model saw, kept for an escalation (class D). Never on
         the verdict or in the audit record."""
+        self.claim: RunClaim | None = None
+        """M6-04: the run the verified context names. Never on the verdict."""
+        self.ticket: Ticket | None = None
+        """M6-04: the call this check reserved in its run, until the decision settles it."""
+        self.marks_held = False
+        """M6-04: a hold of this check marks its run."""
+        self.names_payees = False
+        """M6-04 step 4: an allowed check of the user's own message names its payees in its run."""
+        self.typed_text: str | None = None
+        """M6-04 step 4: the content, as it arrived, of a check the runtime says is what the user
+        typed. Set only at ``input``. Never on the verdict, never recorded."""
         self.clock = service._clock
         self.start = self.clock()
         self.trace: CheckTrace = NULL_TRACE
@@ -405,6 +435,7 @@ class _Run:
         self.fields: dict[str, Any] = {
             "request_id": request_id,
             "tenant_id": None,
+            "agent_id": None,
             "guard_point": _label(guard_point),
             "checked_at": service._wall_clock(),
             "floor_fail_mode": service._settings.floor_fail_mode,
@@ -485,6 +516,8 @@ class GuardService:
         candidates: CandidateSource | None = None,
         shadow: ShadowSink | None = None,
         escalations: EscalationSink | None = None,
+        run_ledger: RunLedger | None = None,
+        known_payees: CachedKnownPayees | None = None,
         projects: Mapping[str, ProjectBackend] | None = None,
         content: ContentSubmitter | None = None,
         repeat_store: RepeatAttemptStore | None = None,
@@ -559,6 +592,15 @@ class GuardService:
         """M5-07: ``async ended(tenant_id) -> bool`` on the tenant directory, when it has one
         (the cached directory does): True once the tenant is terminating or terminated."""
         self._escalations = escalations
+        self._runs = run_ledger
+        """M6-04: the run ledger, or None: no run store is declared, and every money call under
+        a limit that judges a run takes ``run__state``."""
+        if run_ledger is not None:
+            run_ledger.on_reset = self._alert_run_record_reset
+        self._known = known_payees
+        """M6-04 step 4: the tenants' lists of known payees, or None: none is kept, and a payee
+        counts as named only by the user or by a person's approval in its run."""
+        self._run_tasks: set[asyncio.Task[Any]] = set()
         self._content = content
         self._telemetry = telemetry or NullTelemetry()
         self._nonce_source = nonce_source
@@ -641,6 +683,10 @@ class GuardService:
         """Stop the policy cache's background refreshes, then close the gateway: flush its
         alert and metering events and stop orphaned calls."""
         try:
+            if self._run_tasks:  # settlements still being written
+                await asyncio.wait(list(self._run_tasks), timeout=5.0)
+            if self._runs is not None:
+                await self._runs.aclose()
             await self._cache.aclose()
             await self.drain_shadow(cancel=True)
         finally:
@@ -704,6 +750,8 @@ class GuardService:
             except Exception as exc:
                 logger.exception("guard check failed; failing closed")
                 verdict = run.fail_closed(f"unexpected {type(exc).__name__}")
+            # The run first (M6-04): the next call of the run must find this one counted.
+            await self._settle_run(run, verdict)
             # Route the escalation and store the content first: neither waits, and the audit may
             # (M7-04: a regulated tenant's record waits for room), so a caller cancelled during
             # that wait has already had its escalation routed and its content stored.
@@ -714,6 +762,7 @@ class GuardService:
             await self._record_audit(verdict)
             return verdict
         finally:
+            self._abandon_reservation(run)
             self._release_repeat(run, verdict)
             self._end_trace(run.trace, verdict)
 
@@ -800,6 +849,48 @@ class GuardService:
             logger.exception("a provider refusal could not be routed to a person; blocking")
             return False
 
+    def _alert_run_record_reset(self, reason: str, began: float, longest_hours: int) -> None:
+        """The record of the end users' windows began (again) at ``began``: tell the operator,
+        who can tell the tenants. Called by the run ledger while it serves a check; never raises."""
+        sink = self._alert_sink
+        if sink is None:
+            return
+        began_at = datetime.fromtimestamp(began, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        whole = datetime.fromtimestamp(began + 24 * 3600, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+        longest = (
+            ""
+            if longest_hours <= 0
+            else f", and for the longest window this copy has judged ({longest_hours} h) at "
+            + datetime.fromtimestamp(began + longest_hours * 3600, tz=UTC).strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+        )
+        alert = Alert(
+            severity=AlertSeverity.WARNING,
+            kind=ALERT_RUN_RECORD_RESET,
+            message=(
+                f"the record of end users' windows began again at {began_at} ({reason}): every "
+                f"money call under a limit for each end user is held until the record has been "
+                f"whole for its window; for the default window of 24 h that is until {whole}"
+                f"{longest}. Tell the tenants."
+            ),
+            key_id="",
+            tenant_id="",
+            guard_point="tool_call",
+            reason=reason,
+        )
+
+        def emit() -> None:
+            try:
+                sink.emit(alert)
+            except Exception:
+                logger.exception("the run record reset alert could not be raised")
+
+        try:
+            asyncio.get_running_loop().run_in_executor(None, emit)
+        except RuntimeError:
+            emit()
+
     def _alert_refusal_cap(self, tenant_id: str, guard_point: str) -> None:
         """One alert per tenant per window: the cap on refusals sent to a person is spent.
         Off the check path; never raises."""
@@ -878,6 +969,7 @@ class GuardService:
             bundle_hash=policy.bundle_hash,
             policy_source=PolicySource.ACTIVE,
             policy_error=None,
+            agent_profile=policy.agent_profile,
         )
         try:
             return await self._evaluate(
@@ -930,6 +1022,7 @@ class GuardService:
             verified = None
         if verified is not None:
             run.fields["tenant_id"] = verified.tenant_id
+            run.fields["agent_id"] = verified.agent_id
         if isinstance(content, str):
             run.fields["content_sha256"] = content_sha256(content)
         return run.finish(
@@ -1109,12 +1202,14 @@ class GuardService:
         content: str,
         tool: str | None,
         policy: GuardPointPolicy,
+        production: bool = False,
     ) -> list[DeterministicHit] | Verdict:
         """Step 4's rules, all of them (so the record shows every rule that fired, not only
         the first): the hits, or a fail-closed verdict if the cross-tenant scan couldn't run.
         Only rule ids and counts are kept, never what matched."""
         checks = policy.checks
         hits: list[DeterministicHit] = []
+        money: tuple[MoneyLimits, MoneyEffect | None, int] | None = None
         if guard_point == "tool_call":
             # M3-03: the arguments' schema first, then the allow-list and the mismatch check.
             info = _registered_tool(policy, tenant_id, tool)
@@ -1124,6 +1219,12 @@ class GuardService:
                 hits.append(hit)
             if (hit := check_tool_mismatch(content, tool)) is not None:
                 hits.append(hit)
+            if checks.money_limits is not None:  # M6-04: the bundle's money limits
+                profile = policy.profile
+                tools = profile.tools if profile.tenant_id == tenant_id else {}
+                is_money, effect = money_call(tools, tool, content)
+                if is_money:
+                    money = (checks.money_limits, effect, len(hits))
         if guard_point == "plan" and (hit := check_plan_allowlist(checks, content)) is not None:
             hits.append(hit)
         if checks.deny_rules:
@@ -1156,7 +1257,91 @@ class GuardService:
                 )
             if hit is not None:
                 hits.append(hit)
+        if money is not None:
+            # Last, when every other rule has spoken: a call something else blocks is not
+            # reserved in its run. The hits are listed where the money rules stand.
+            limits, effect, at = money
+            found = limit_hits(limits, effect)
+            if limits.needs_run and production:
+                blocked = any(h.action is DeterministicAction.BLOCK for h in hits) or any(
+                    h.action is DeterministicAction.BLOCK for h in found
+                )
+                found = merged(
+                    found + await self._run_hits(run, tenant_id, limits, effect, blocked)
+                )
+            hits[at:at] = deterministic_hits(found)
         return hits
+
+    async def _run_hits(
+        self,
+        run: _Run,
+        tenant_id: str,
+        limits: MoneyLimits,
+        effect: MoneyEffect | None,
+        blocked: bool,
+    ) -> list[LimitHit]:
+        """The hits of the limits that need the run's history (M6-04), reserving the call in
+        its run unless it is blocked. ``run.ticket`` holds the reservation to settle."""
+        if self._runs is None:
+            # No run store was declared: blocked, whatever the tenant chose for a missing run.
+            return [limit_hit(RUN_STATE_RULE, limits.run_enforcing, DeterministicAction.BLOCK)]
+        from guardrail_engine.escalation.model import item_id_for
+
+        item_id = item_id_for(
+            tenant_id,
+            run.fields["request_id"],
+            "tool_call",
+            run.fields.get("content_sha256"),
+            run.fields.get("agent_id"),
+        )
+        known: frozenset[str] = frozenset()
+        if self._known is not None and limits.names_payees and run.scope is not None:
+            known = await self._known.hashes(run.scope)
+        reservation = await self._runs.reserve(
+            run.claim, effect, limits, item_id=item_id, hold=not blocked, known=known
+        )
+        run.ticket = reservation.ticket
+        return list(reservation.hits)
+
+    async def _settle_run(self, run: _Run, verdict: Verdict) -> None:
+        """Tell the run what was decided (M6-04): ``allow`` counts its reserved call,
+        ``escalate`` leaves it reserved for the person who decides, and anything else frees it.
+        A step held at ``input`` or ``tool_result`` marks the run, unless the block is the
+        platform's own passing trouble, which the caller may simply try again."""
+        if self._runs is None:
+            return
+        ticket, run.ticket = run.ticket, None
+        if ticket is not None and verdict.decision is not Decision.ESCALATE:
+            allowed = verdict.decision is Decision.ALLOW
+            await asyncio.shield(self._run_task(self._runs.settle(ticket, allowed=allowed)))
+        if (
+            run.marks_held
+            and run.claim is not None
+            and verdict.decision is not Decision.ALLOW
+            and not verdict.retryable
+        ):
+            await asyncio.shield(self._run_task(self._runs.mark_held(run.claim)))
+        text, run.typed_text = run.typed_text, None
+        named = (
+            payees_typed_in(text)  # the user's own message, allowed: its payees are named
+            if run.names_payees and text is not None and verdict.decision is Decision.ALLOW
+            else []
+        )
+        if named and run.claim is not None:
+            await asyncio.shield(self._run_task(self._runs.name_payees(run.claim, named)))
+
+    def _run_task(self, work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """``work`` on a task of its own, so that a cancelled caller doesn't stop it."""
+        task = asyncio.ensure_future(work)
+        self._run_tasks.add(task)
+        task.add_done_callback(self._run_tasks.discard)
+        return task
+
+    def _abandon_reservation(self, run: _Run) -> None:
+        """A check that ends with no verdict frees what it reserved."""
+        ticket, run.ticket = run.ticket, None
+        if ticket is not None and self._runs is not None:
+            self._run_task(self._runs.settle(ticket, allowed=False))
 
     async def _tenant_ended(self, tenant_id: str) -> bool | None:
         """True if ended, False if not, None if the status can't be read. The
@@ -1185,7 +1370,21 @@ class GuardService:
             )
         tenant_id = verified.tenant_id
         run.fields["tenant_id"] = tenant_id
+        run.fields["agent_id"] = verified.agent_id
         run.scope = verified.scope
+        if verified.run_id is not None and verified.agent_id is not None:
+            # M6-04: the run the **verified** context names, and nothing else, ever
+            run.claim = RunClaim(
+                tenant_id,
+                verified.agent_id,
+                verified.run_id,
+                verified.run_started_at,
+                verified.end_user,
+                verified.end_user_key_since or 0,
+                verified.end_user_key_outdated is True,
+            )
+            if getattr(ctx, "typed_by_user", False) is True and guard_point == "input":
+                run.typed_text = content if isinstance(content, str) else None
         claimed = getattr(ctx, "payload_tenant_id", None)
         if claimed is not None and claimed != tenant_id:
             logger.warning(
@@ -1218,6 +1417,7 @@ class GuardService:
                 )
             if ended:
                 run.fields["tenant_id"] = None
+                run.fields["agent_id"] = None
                 run.scope = None
                 return run.finish(
                     Decision.FORBIDDEN,
@@ -1278,15 +1478,22 @@ class GuardService:
             else:
                 run.fields["candidate_version"] = candidate.version
                 shadow_task = self._start_shadow(
-                    verified.scope, guard_point, content, conversation, tool, candidate, run
-                )
+                    verified.scope, guard_point, content, conversation, tool,
+                    candidate.for_agent(verified.agent_id), run,
+                )  # fmt: skip
+        from_lookup = policy is lookup.policy
+        # M8-06: each version picks by its own profiles, from the verified agent only
+        policy = policy.for_agent(verified.agent_id)
         run.fields.update(
             bundle_version=policy.version,
             bundle_hash=policy.bundle_hash,
-            policy_source=lookup.source if policy is lookup.policy else PolicySource.ACTIVE,
-            policy_error=lookup.error if policy is lookup.policy else None,
+            policy_source=lookup.source if from_lookup else PolicySource.ACTIVE,
+            policy_error=lookup.error if from_lookup else None,
+            agent_profile=policy.agent_profile,
         )
         run.policy = policy
+        run.marks_held = policy.checks.marks_held_step
+        run.names_payees = policy.checks.names_payees
         verdict = await self._evaluate(
             run, tenant_id, guard_point, content, conversation, tool, policy, count_repeats=True
         )
@@ -1318,7 +1525,8 @@ class GuardService:
         """Count the verdict's block of this content (M7-03). Never raises."""
         slot, run.repeat_slot = run.repeat_slot, None
         if slot is not None and counts_as_block(verdict):
-            await self._repeats.note(slot, self._clock())
+            rules = {} if run.policy is None else run.policy.rules
+            await self._repeats.note(slot, self._clock(), own=made_by_profile_alone(verdict, rules))
 
     async def _decide(
         self,
@@ -1428,6 +1636,12 @@ class GuardService:
         # A deterministic block makes no model call.
         tokens = count_tokens(content)
         run.fields.update(content_sha256=content_sha256(content), content_tokens=tokens)
+        if policy.agent_refusal is not None:  # M8-06: nothing about the content is judged
+            return run.finish(
+                Decision.BLOCK,
+                Reason.DETERMINISTIC,
+                deterministic=(agent_refusal_hit(policy.agent_refusal),),
+            )
         # M3-04: ``tool_result`` is chunked, so its size limit is the most chunks one result
         # may need; the exact count is taken on the redacted content, which is what is cut.
         chunked = guard_point == CHUNKED_GUARD_POINT
@@ -1442,7 +1656,10 @@ class GuardService:
                 detail=f"content is {tokens} tokens; the cap is {cap}"
                 + (f" ({self._settings.max_chunks_per_result} chunks)" if chunked else ""),
             )
-        found = await self._deterministic_checks(run, tenant_id, guard_point, content, tool, policy)
+        # ``count_repeats`` marks the production check path: only it reserves in a run.
+        found = await self._deterministic_checks(
+            run, tenant_id, guard_point, content, tool, policy, production=count_repeats
+        )
         if isinstance(found, Verdict):
             return found
         hits = found
@@ -1456,7 +1673,9 @@ class GuardService:
             # refused here, before redaction, the model and the provider are spent on it again.
             # Copies sent at the same moment go one at a time (single flight): the others wait
             # for the call in flight, within this check's time, and read the count again.
-            slot = self._repeats.slot(tenant_id, guard_point, tool, content, policy.bundle_hash)
+            slot = self._repeats.slot(
+                tenant_id, guard_point, tool, content, policy.bundle_hash, policy.rules_profile
+            )
             left = max(
                 0.0,
                 self._config.gateway.cap_for(guard_point) - (self._clock() - run.start),

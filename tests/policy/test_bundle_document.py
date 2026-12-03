@@ -196,9 +196,9 @@ def test_a_document_with_a_non_json_value_is_a_schema_error(compiler, tenant, bu
 # --------------------------------------------------------------------------- schema_version
 
 
-def test_current_schema_version_is_1():
-    assert CURRENT_SCHEMA_VERSION == 1
-    assert SUPPORTED_SCHEMA_VERSIONS == (1,)
+def test_current_schema_version_is_3():
+    assert CURRENT_SCHEMA_VERSION == 3
+    assert SUPPORTED_SCHEMA_VERSIONS == (1, 2, 3)
 
 
 def test_missing_schema_version_is_rejected_with_its_own_code(compiler, tenant, bundle):
@@ -212,7 +212,7 @@ def test_missing_schema_version_is_rejected_with_its_own_code(compiler, tenant, 
         parse_bundle(bundle)
 
 
-@pytest.mark.parametrize("value", [0, 2, 99, -1, "1", 1.0, True, None, [1]])
+@pytest.mark.parametrize("value", [0, 4, 99, -1, "1", 1.0, True, None, [1]])
 def test_unknown_schema_version_is_rejected_with_its_own_code(compiler, tenant, bundle, value):
     bundle["schema_version"] = value
     errors = compiler.validate(bundle, tenant)
@@ -292,6 +292,79 @@ DEFAULTS_BY_SCHEMA_VERSION = {
         "audit": {"records_days": None, "store_content": "hash_only", "content_days": None},
     },
 }
+MINIMAL_V2 = {
+    **MINIMAL_V1,
+    "schema_version": 2,
+    "run_limits": {
+        "amount_per_call": {"mode": "log", "currencies": {"EUR": {}}},
+        "payee_change": {"mode": "log", "action": "escalate"},
+    },
+}
+DEFAULTS_BY_SCHEMA_VERSION[2] = {
+    **DEFAULTS_BY_SCHEMA_VERSION[1],
+    "schema_version": 2,
+    "run_limits": {
+        "amount_per_call": {
+            "mode": "log",
+            "currencies": {"EUR": {"escalate_above": None, "block_above": None}},
+            "unlisted_currency": "block",
+        },
+        "payee_change": {"mode": "log", "action": "escalate"},
+    },
+}
+
+
+def test_defaults_filled_in_for_schema_version_2_are_frozen():
+    filled = parse_bundle(MINIMAL_V2).bundle.model_dump(mode="json")
+    assert filled == DEFAULTS_BY_SCHEMA_VERSION[2]
+
+
+def test_a_version_2_document_without_limits_reads_as_version_1_does():
+    filled = parse_bundle({**MINIMAL_V1, "schema_version": 2}).bundle.model_dump(mode="json")
+    assert filled == {**DEFAULTS_BY_SCHEMA_VERSION[1], "schema_version": 2}
+
+
+MINIMAL_V3 = {
+    **MINIMAL_V2,
+    "schema_version": 3,
+    "agent_profiles": {
+        "unlisted_agents": "tenant_policy",
+        "profiles": {"bare": {}, "limited": {"run_limits": MINIMAL_V2["run_limits"]}},
+        "agents": {"ag_one": "bare"},
+    },
+}
+DEFAULTS_BY_SCHEMA_VERSION[3] = {
+    **DEFAULTS_BY_SCHEMA_VERSION[2],
+    "schema_version": 3,
+    "agent_profiles": {
+        "unlisted_agents": "tenant_policy",
+        "profiles": {
+            "bare": {},
+            "limited": {"run_limits": DEFAULTS_BY_SCHEMA_VERSION[2]["run_limits"]},
+        },
+        "agents": {"ag_one": "bare"},
+    },
+}
+
+
+def test_defaults_filled_in_for_schema_version_3_are_frozen():
+    filled = parse_bundle(MINIMAL_V3).bundle.model_dump(mode="json")
+    assert filled == DEFAULTS_BY_SCHEMA_VERSION[3]
+
+
+@pytest.mark.parametrize("older", [1, 2])
+def test_a_version_3_document_without_profiles_reads_as_an_older_one_does(older):
+    document = {**(MINIMAL_V1 if older == 1 else MINIMAL_V2), "schema_version": 3}
+    filled = parse_bundle(document).bundle.model_dump(mode="json")
+    assert filled == {**DEFAULTS_BY_SCHEMA_VERSION[older], "schema_version": 3}
+
+
+@pytest.mark.parametrize("older", [1, 2])
+def test_an_older_version_may_not_have_agent_profiles(older):
+    document = {**MINIMAL_V1, "schema_version": older, "agent_profiles": None}
+    with pytest.raises(PolicyInvalidError) as why:
+        parse_bundle(document)
+    assert [(e.code, e.path) for e in why.value.errors] == [(E.SCHEMA_INVALID, "$.agent_profiles")]
 
 
 def test_every_supported_schema_version_has_a_defaults_snapshot():

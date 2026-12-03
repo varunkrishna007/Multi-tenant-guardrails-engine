@@ -34,6 +34,8 @@ that are not one of the four roles grant nothing); ``platform_operator`` (only t
 
 from __future__ import annotations
 
+import asyncio
+import math
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -52,6 +54,9 @@ KEY_TYPES = {"RS256": "RSA", "ES256": "EC"}
 MAX_TOKEN_CHARS = 8192
 LEEWAY_S = 30
 JWKS_MIN_REFRESH_S = 30.0
+DEFAULT_KEYS_MAX_HELD_S = 3600.0
+"""How long the keys of an agent token or of a client assertion keep verifying after the last
+read of their JWKS that succeeded. Past it they verify nothing until a read succeeds."""
 MAX_SUBJECT_CHARS = 256
 MAX_ISSUER_CHARS = 512
 REQUIRED_CLAIMS = ("exp", "iat", "iss", "aud", "sub")
@@ -185,6 +190,89 @@ class OidcConfig:
         return sorted(self.issuers - set(self.machine_markers))
 
 
+class JwksKeys:
+    """One issuer's signing keys, pinned by ``kid``. An unknown ``kid`` re-reads the JWKS, at
+    most once per :data:`JWKS_MIN_REFRESH_S`; callers that arrive during a read wait for it, so
+    a cold cache refuses no good token. With ``max_age_s``, keys older than that are re-read
+    too, so a key the issuer has removed stops verifying once the JWKS is read again. If a
+    re-read fails, the keys already held are kept. While the last read failed, a ``kid`` that
+    isn't held is ``jwks_unavailable``, not unknown.
+
+    With ``max_held_s``, kept keys don't last for ever: once that long has passed since the
+    last read that succeeded, **every** ``kid`` is ``jwks_unavailable`` until one succeeds. So a
+    removed key stops verifying after that long at the latest, whether or not the JWKS can be
+    read. It can't be shorter than the time between reads."""
+
+    def __init__(
+        self,
+        source: JwksSource,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        max_age_s: float | None = None,
+        max_held_s: float | None = None,
+    ) -> None:
+        least = max(max_age_s or 0.0, JWKS_MIN_REFRESH_S)
+        if max_held_s is not None and not least <= max_held_s < math.inf:  # nor a NaN
+            raise ValueError(f"keys can be held for {least:g} s at the least, and not for ever")
+        self._max_held_s = max_held_s
+        self._source = source
+        self._clock = clock
+        self._max_age_s = max_age_s
+        self._keys: dict[str, tuple[PyJWK, str | None]] = {}
+        self._last_fetch = float("-inf")
+        self._read_at = float("-inf")
+        self._reading = asyncio.Lock()
+        self._failed = False
+        """The last read failed, or never finished: an unheld ``kid`` may well be good."""
+
+    async def key(self, kid: str) -> tuple[PyJWK, str | None]:
+        """The key and the algorithm its JWK names, or raises :class:`AuthenticationError`
+        (``unknown_key``, ``jwks_unavailable``)."""
+        stale = self._max_age_s is not None and self._clock() - self._read_at >= self._max_age_s
+        if kid not in self._keys or stale:
+            async with self._reading:
+                await self._refresh(kid)
+        if self._max_held_s is not None and self._clock() - self._read_at >= self._max_held_s:
+            raise AuthenticationError("jwks_unavailable")  # too long without a good read
+        key = self._keys.get(kid)
+        if key is None:
+            raise AuthenticationError("unknown_key")
+        return key
+
+    async def _refresh(self, kid: str) -> None:
+        now = self._clock()
+        stale = self._max_age_s is not None and now - self._read_at >= self._max_age_s
+        if kid in self._keys and not stale:
+            return
+        if now - self._last_fetch < JWKS_MIN_REFRESH_S:
+            if self._failed and kid not in self._keys:
+                raise AuthenticationError("jwks_unavailable")
+            return
+        self._last_fetch = now
+        self._failed = True  # until this read succeeds
+        try:
+            document = await self._source.fetch()
+            keys = document["keys"]
+            parsed: dict[str, tuple[PyJWK, str | None]] = {}
+            for entry in keys:
+                if not isinstance(entry, dict) or entry.get("kty") not in {"RSA", "EC"}:
+                    continue
+                if entry.get("use", "sig") != "sig" or not isinstance(entry.get("kid"), str):
+                    continue
+                try:
+                    alg = entry.get("alg")
+                    parsed[entry["kid"]] = (PyJWK(entry), alg if isinstance(alg, str) else None)
+                except jwt.PyJWTError:
+                    continue
+        except Exception:
+            if kid in self._keys:
+                return  # the keys held still serve while the JWKS can't be read
+            raise AuthenticationError("jwks_unavailable") from None
+        self._keys = parsed
+        self._read_at = now
+        self._failed = False
+
+
 class PyJwtAuthenticator:
     def __init__(
         self,
@@ -205,9 +293,7 @@ class PyJwtAuthenticator:
             raise ValueError("there must be a JWKS source for every issuer, and only for them")
         self._config = config
         self._sources = sources
-        self._clock = clock
-        self._keys: dict[str, dict[str, tuple[PyJWK, str | None]]] = {i: {} for i in sources}
-        self._last_fetch: dict[str, float] = dict.fromkeys(sources, float("-inf"))
+        self._jwks = {issuer: JwksKeys(src, clock=clock) for issuer, src in sources.items()}
 
     def unmarked_issuers(self) -> list[str]:
         """The issuers that say nothing about how their machine tokens are marked; the
@@ -230,7 +316,7 @@ class PyJwtAuthenticator:
         if not isinstance(kid, str) or not kid:
             raise AuthenticationError("unknown_key")
         issuer = self._claimed_issuer(bearer_token)
-        key, jwk_alg = await self._key(issuer, kid)
+        key, jwk_alg = await self._jwks[issuer].key(kid)
         if key.key_type != KEY_TYPES[algorithm] or (jwk_alg is not None and jwk_alg != algorithm):
             raise AuthenticationError("unsupported_algorithm")
         claims = self._decode(bearer_token, key, algorithm, issuer)
@@ -250,38 +336,6 @@ class PyJwtAuthenticator:
         if not isinstance(issuer, str) or issuer not in self._sources:
             raise AuthenticationError("wrong_issuer")
         return issuer
-
-    async def _key(self, issuer: str, kid: str) -> tuple[PyJWK, str | None]:
-        if kid not in self._keys[issuer]:
-            await self._refresh(issuer)
-        key = self._keys[issuer].get(kid)
-        if key is None:
-            raise AuthenticationError("unknown_key")
-        return key
-
-    async def _refresh(self, issuer: str) -> None:
-        """Re-read the issuer's JWKS, at most once per :data:`JWKS_MIN_REFRESH_S`."""
-        now = self._clock()
-        if now - self._last_fetch[issuer] < JWKS_MIN_REFRESH_S:
-            return
-        self._last_fetch[issuer] = now
-        try:
-            document = await self._sources[issuer].fetch()
-            keys = document["keys"]
-            parsed: dict[str, tuple[PyJWK, str | None]] = {}
-            for entry in keys:
-                if not isinstance(entry, dict) or entry.get("kty") not in {"RSA", "EC"}:
-                    continue
-                if entry.get("use", "sig") != "sig" or not isinstance(entry.get("kid"), str):
-                    continue
-                try:
-                    alg = entry.get("alg")
-                    parsed[entry["kid"]] = (PyJWK(entry), alg if isinstance(alg, str) else None)
-                except jwt.PyJWTError:
-                    continue
-        except Exception:
-            raise AuthenticationError("jwks_unavailable") from None
-        self._keys[issuer] = parsed
 
     def _decode(self, token: str, key: PyJWK, algorithm: str, issuer: str) -> dict[str, Any]:
         try:

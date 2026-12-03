@@ -37,6 +37,14 @@ The key is `(tenant, guard point, tool, repeat key, bundle hash)`.
 * It is **per tenant**: the key starts with the tenant id, and each tenant has its own bound on the
   keys it may hold, so one tenant's traffic can't push another's counts out.
 
+## Agent profiles
+
+All of a tenant's agents share one count. A block that only an [agent
+profile's rules](m8-06-agent-profiles.md#repeated-blocked-content) made is counted under the key
+and the profile's name instead, and a check is refused once the shared count and its own
+profile's together reach the threshold. One call for a content is in flight at a time across all
+profiles, and the open mark an allow leaves is each profile's own.
+
 ## What counts as a block
 
 A final verdict whose decision is `block` and whose reason is `policy` (the model answered and the

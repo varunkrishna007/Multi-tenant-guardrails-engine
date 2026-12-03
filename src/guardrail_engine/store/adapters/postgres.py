@@ -82,6 +82,7 @@ from guardrail_engine.admin.tool_registry import (
     ToolEvent,
     ToolStore,
 )
+from guardrail_engine.deterministic.money import ToolMoneyMap
 from guardrail_engine.directory.model import (
     DirectoryAuditEvent,
     TenantChanged,
@@ -101,6 +102,7 @@ from guardrail_engine.guard.shadow import (
 from guardrail_engine.policy.catalog import Catalog
 from guardrail_engine.policy.diff import DiffEntry
 from guardrail_engine.policy.document import ParsedBundle
+from guardrail_engine.policy.loosening import LooseningChange
 from guardrail_engine.store.adapters.approval_sql import consume as consume_approval
 from guardrail_engine.store.port import (
     UNCHECKED,
@@ -159,6 +161,18 @@ MIGRATIONS = (
     "054_decision_record_keys.sql",
     "055_escalation_candidate_rules.sql",
     "056_provider_degraded_actions.sql",
+    "057_tool_money_map.sql",
+    "058_agent_identity.sql",
+    "059_agent_registry.sql",
+    "062_agent_onboarding.sql",
+    "064_agent_runs.sql",
+    "066_agent_enabled_rule.sql",
+    "067_agent_runs_end_with_cut_off.sql",
+    "068_decision_record_agent_profile.sql",
+    "069_agent_profile_loosening.sql",
+    "070_golden_set_profile.sql",
+    "071_known_payees.sql",
+    "074_end_users.sql",
 )
 """Run in order by :func:`apply_schema`, as the role that will own the tables."""
 APP_ROLE_GRANTS = "002_app_role_grants.sql"
@@ -180,10 +194,18 @@ APPROVAL_GRANTS = "041_approval_grants.sql"
 APPROVAL_OPERATOR_POLICIES = "042_approval_operator_policies.sql"
 OFFBOARDING_ROLE_GRANTS = "044_offboarding_role_grants.sql"
 NIGHTLY_GRANTS = "052_nightly_redteam_grants.sql"
+AGENT_REGISTRY_GRANTS = "060_agent_registry_grants.sql"
+AGENT_ONBOARDING_GRANTS = "063_agent_onboarding_grants.sql"
+ISSUER_ROLE_GRANTS = "061_issuer_role_grants.sql"
+AGENT_RUN_GRANTS = "065_agent_run_grants.sql"
 NIGHTLY_OPERATOR_POLICIES = "053_nightly_redteam_operator_policies.sql"
 CONTENT_GRANTS = "048_stored_content_grants.sql"
 CONTENT_RETENTION_GRANTS = "049_stored_content_retention_grants.sql"
 CONTENT_OPERATOR_POLICIES = "050_stored_content_operator_policies.sql"
+KNOWN_PAYEE_GRANTS = "072_known_payee_grants.sql"
+KNOWN_PAYEE_OPERATOR_POLICIES = "073_known_payee_operator_policies.sql"
+END_USER_ISSUER_GRANTS = "075_end_user_grants.sql"
+END_USER_KEY_READ_GRANTS = "076_end_user_key_read_grants.sql"
 """Run by :func:`apply_app_role_grants`, as the owner, once per service role."""
 _APP_ROLE_VARIABLE = ':"app_role"'  # psql's quoted-identifier variable syntax
 _MIGRATION_LOCK = 0x4D31_3032  # "M102": one migration run at a time
@@ -232,11 +254,33 @@ async def apply_app_role_grants(pool: asyncpg.Pool, app_role: str) -> None:
             APPROVAL_GRANTS,
             CONTENT_GRANTS,
             NIGHTLY_GRANTS,
+            AGENT_REGISTRY_GRANTS,
+            AGENT_ONBOARDING_GRANTS,
+            KNOWN_PAYEE_GRANTS,
+            END_USER_KEY_READ_GRANTS,
         ):
             sql = migration_sql(name)
             if _APP_ROLE_VARIABLE not in sql:
                 raise RuntimeError(f"{name} does not use {_APP_ROLE_VARIABLE}")
             await conn.execute(sql.replace(_APP_ROLE_VARIABLE, quoted))
+
+
+_ISSUER_VARIABLE = ':"issuer_role"'
+
+
+async def apply_issuer_role_grants(pool: asyncpg.Pool, issuer_role: str) -> None:
+    """Give ``issuer_role`` (the context issuer's own role) read access to the agent registry,
+    and nothing that changes it; and, for the runs it starts, SELECT, INSERT and DELETE of that
+    one table. Run as the owner."""
+    if not issuer_role or "\x00" in issuer_role:
+        raise ValueError("issuer_role must be a non-empty role name")
+    quoted = '"' + issuer_role.replace('"', '""') + '"'
+    async with pool.acquire() as conn, conn.transaction():
+        for name in (ISSUER_ROLE_GRANTS, AGENT_RUN_GRANTS, END_USER_ISSUER_GRANTS):
+            sql = migration_sql(name)
+            if _ISSUER_VARIABLE not in sql:
+                raise RuntimeError(f"{name} does not use {_ISSUER_VARIABLE}")
+            await conn.execute(sql.replace(_ISSUER_VARIABLE, quoted))
 
 
 _RETENTION_VARIABLE = ':"retention_role"'
@@ -290,6 +334,7 @@ async def apply_operator_policy(pool: asyncpg.Pool, operator_role: str) -> None:
         APPROVAL_OPERATOR_POLICIES,
         CONTENT_OPERATOR_POLICIES,
         NIGHTLY_OPERATOR_POLICIES,
+        KNOWN_PAYEE_OPERATOR_POLICIES,
     ):
         more = migration_sql(name)
         if _OPERATOR_VARIABLE not in more:
@@ -374,6 +419,14 @@ class PostgresCatalogReferences:
                 "SELECT 1 FROM jsonb_array_elements("
                 "CASE WHEN jsonb_typeof(document::jsonb -> 'rules') = 'array' "
                 "THEN document::jsonb -> 'rules' ELSE '[]'::jsonb END) r "
+                "WHERE r ->> 'origin' = $1) "
+                "OR EXISTS ("  # an agent profile's rules (M8-06)
+                "SELECT 1 FROM jsonb_each("
+                "CASE WHEN jsonb_typeof(document::jsonb #> '{agent_profiles,profiles}') "
+                "= 'object' THEN document::jsonb #> '{agent_profiles,profiles}' "
+                "ELSE '{}'::jsonb END) p, "
+                "jsonb_array_elements(CASE WHEN jsonb_typeof(p.value -> 'rules') = 'array' "
+                "THEN p.value -> 'rules' ELSE '[]'::jsonb END) r "
                 "WHERE r ->> 'origin' = $1)"
             )
         else:
@@ -1037,8 +1090,17 @@ class PostgresToolStore:
 _TOOL_COLUMNS = (
     "name, description, read_only, status, hold_reason, description_hash, submitted_by, "
     "submitted_at, reviewed_by, reviewed_at, version, pending_description, pending_read_only, "
-    "pending_hash, pending_reason, pending_by, pending_at"
+    "pending_hash, pending_reason, pending_by, pending_at, money, pending_money"
 )
+
+
+def _money_map(value: str | None) -> ToolMoneyMap | None:
+    """A stored money map (``jsonb``, read as text), or None."""
+    return None if value is None else ToolMoneyMap.from_json(json.loads(value))
+
+
+def _money_text(money: ToolMoneyMap | None) -> str | None:
+    return None if money is None else json.dumps(money.to_json())
 
 
 def _tool_entry(r: Any) -> ToolEntry:
@@ -1052,7 +1114,9 @@ def _tool_entry(r: Any) -> ToolEntry:
         else PendingEdit(
             r["pending_description"], r["pending_read_only"], r["pending_hash"],
             r["pending_reason"], r["pending_by"], r["pending_at"],
+            _money_map(r["pending_money"]),
         ),
+        money=_money_map(r["money"]),
     )  # fmt: skip
 
 
@@ -1095,11 +1159,11 @@ class _ScopedPostgresTools:
             raise ScopeMismatchError()
         await conn.execute(
             "INSERT INTO tenant_tool_audit (tenant_id, at, actor, cross_tenant, operator, action, "
-            "name, description_hash, status, reason, fired) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)",
+            "name, description_hash, status, reason, fired, money) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb)",
             tenant_id, e.at, e.actor, e.cross_tenant, e.operator, e.action, e.name,
             e.description_hash, e.status, e.reason,
-            json.dumps([{"rule": k, "action": a} for k, a in e.fired]),
+            json.dumps([{"rule": k, "action": a} for k, a in e.fired]), _money_text(e.money),
         )  # fmt: skip
 
     async def save(
@@ -1119,6 +1183,8 @@ class _ScopedPostgresTools:
                     entry.pending.submitted_by, entry.pending.submitted_at,
                 )
             ),
+            _money_text(entry.money),
+            None if entry.pending is None else _money_text(entry.pending.money),
         )  # fmt: skip
         async with self._conn() as conn:
             if expected_version is None:
@@ -1126,8 +1192,9 @@ class _ScopedPostgresTools:
                     "INSERT INTO tenant_tools (tenant_id, name, description, read_only, status, "
                     "hold_reason, description_hash, submitted_by, submitted_at, reviewed_by, "
                     "reviewed_at, version, pending_description, pending_read_only, pending_hash, "
-                    "pending_reason, pending_by, pending_at) "
-                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) "
+                    "pending_reason, pending_by, pending_at, money, pending_money) "
+                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,"
+                    "$19::jsonb,$20::jsonb) "
                     "ON CONFLICT DO NOTHING",
                     *values,
                 )
@@ -1138,8 +1205,9 @@ class _ScopedPostgresTools:
                     "hold_reason=$6, description_hash=$7, submitted_by=$8, submitted_at=$9, "
                     "reviewed_by=$10, reviewed_at=$11, version=$12, pending_description=$13, "
                     "pending_read_only=$14, pending_hash=$15, pending_reason=$16, "
-                    "pending_by=$17, pending_at=$18 "
-                    "WHERE tenant_id=$1 AND name=$2 AND version=$19",
+                    "pending_by=$17, pending_at=$18, money=$19::jsonb, "
+                    "pending_money=$20::jsonb "
+                    "WHERE tenant_id=$1 AND name=$2 AND version=$21",
                     *values, expected_version,
                 )  # fmt: skip
                 done = updated.endswith(" 1")
@@ -1170,7 +1238,7 @@ class _ScopedPostgresTools:
         async with self._conn() as conn:
             rows = await conn.fetch(
                 "SELECT at, actor, tenant_id, action, name, description_hash, status, reason, "
-                "fired, cross_tenant, operator FROM tenant_tool_audit WHERE tenant_id = $1 "
+                "fired, cross_tenant, operator, money FROM tenant_tool_audit WHERE tenant_id = $1 "
                 "ORDER BY id",
                 tenant_id,
             )
@@ -1181,6 +1249,7 @@ class _ScopedPostgresTools:
                 reason=r["reason"],
                 fired=tuple((f["rule"], f["action"]) for f in json.loads(r["fired"])),
                 cross_tenant=r["cross_tenant"], operator=r["operator"],
+                money=_money_map(r["money"]),
             )
             for r in rows
         ]  # fmt: skip
@@ -1465,7 +1534,7 @@ class PostgresGoldenStore:
         return _ScopedPostgresGolden(self._pool, scope, self._operator_pool)
 
 
-_GOLDEN_COLUMNS = "set_id, name, set_hash, created_at, created_by, counts, quarantine"
+_GOLDEN_COLUMNS = "set_id, name, set_hash, created_at, created_by, counts, quarantine, profile"
 
 
 def _golden_info(row: asyncpg.Record) -> GoldenSetInfo:
@@ -1473,6 +1542,7 @@ def _golden_info(row: asyncpg.Record) -> GoldenSetInfo:
         row["set_id"], row["name"], row["set_hash"], row["created_at"], row["created_by"],
         json.loads(row["counts"]),
         tuple((q["id"], tuple(q["views"])) for q in json.loads(row["quarantine"])),
+        row["profile"],
     )  # fmt: skip
 
 
@@ -1520,11 +1590,12 @@ class _ScopedPostgresGolden:
                 raise GoldenSetExistsError()
             await conn.execute(
                 "INSERT INTO tenant_golden_sets (tenant_id, set_id, name, set_hash, created_at, "
-                "created_by, counts, quarantine) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)",
+                "created_by, counts, quarantine, profile) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9)",
                 tenant_id, info.set_id, info.name, info.set_hash, info.created_at,
                 info.created_by, json.dumps(info.counts),
                 json.dumps([{"id": i, "views": list(v)} for i, v in info.quarantined]),
+                info.profile,
             )  # fmt: skip
             await conn.executemany(
                 "INSERT INTO tenant_golden_examples (tenant_id, set_id, position, example_id, "
@@ -1563,23 +1634,31 @@ class _ScopedPostgresGolden:
             )  # fmt: skip
         return None if row is None else _golden_info(row)
 
-    async def label_counts(self, tenant_id: str) -> dict[str, dict[str, int]]:
-        return await self._counts(tenant_id, escalation_only=False)
+    async def label_counts(
+        self, tenant_id: str, profile: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        return await self._counts(tenant_id, profile, escalation_only=False)
 
-    async def escalation_label_counts(self, tenant_id: str) -> dict[str, dict[str, int]]:
-        return await self._counts(tenant_id, escalation_only=True)
+    async def escalation_label_counts(
+        self, tenant_id: str, profile: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        return await self._counts(tenant_id, profile, escalation_only=True)
 
-    async def _counts(self, tenant_id: str, *, escalation_only: bool) -> dict[str, dict[str, int]]:
+    async def _counts(
+        self, tenant_id: str, profile: str | None, *, escalation_only: bool
+    ) -> dict[str, dict[str, int]]:
         self._check(tenant_id)
         async with tenant_connection(self._pool, self._scope, self._operator_pool) as conn:
             rows = await conn.fetch(
                 "SELECT DISTINCT e.guard_point, e.label, e.content FROM tenant_golden_examples e "
                 "WHERE e.tenant_id = $1 AND cardinality(e.quarantine) = 0 "
-                "AND (NOT $2::boolean OR EXISTS (SELECT 1 FROM tenant_golden_sets s "
+                "AND EXISTS (SELECT 1 FROM tenant_golden_sets s "
                 "WHERE s.tenant_id = e.tenant_id AND s.set_id = e.set_id "
-                "AND left(s.name, 11) = 'escalation-'))",
+                "AND s.profile IS NOT DISTINCT FROM $3 "
+                "AND (NOT $2::boolean OR left(s.name, 11) = 'escalation-'))",
                 tenant_id,
                 escalation_only,
+                profile,
             )
         labels: dict[tuple[str, str], set[str]] = {}
         for r in rows:  # keyed on the normalised content, as the memory store does
@@ -1655,7 +1734,7 @@ class _ScopedPostgresGolden:
 _EVENT_COLUMNS = (
     "at, actor, tenant_id, action, version, from_version, mode, rollout_percent, bundle_hash, "
     "draft_hash, diff, note, rules, cross_tenant, operator, becomes_active, "
-    "abandoned_candidate, repin_floor, repin_drops"
+    "abandoned_candidate, repin_floor, repin_drops, loosening"
 )
 
 
@@ -1684,6 +1763,11 @@ class PostgresLifecycleStore:
         if not isinstance(scope, TenantScope):
             raise TypeError("scoped() takes a TenantScope")
         return _ScopedPostgresLifecycle(self._pool, self._verifier, scope, self._operator_pool)
+
+    def on_pools(self, pool: asyncpg.Pool, operator_pool: asyncpg.Pool | None) -> bool:
+        """Whether this store's connections come from ``pool`` and, if ``operator_pool`` is
+        given, its operator's from that one (M8-06: a registry has to share its database)."""
+        return pool is self._pool and operator_pool in (None, self._operator_pool)
 
 
 class _ScopedPostgresLifecycle:
@@ -1780,15 +1864,20 @@ class _ScopedPostgresLifecycle:
         await conn.execute(
             f"INSERT INTO tenant_publish_audit ({_EVENT_COLUMNS}) VALUES "
             "($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14, $15, "
-            "$16, $17, $18, $19::jsonb)",
+            "$16, $17, $18, $19::jsonb, $20::jsonb)",
             event.at, event.actor, event.tenant_id, event.action, event.version,
             event.from_version, event.mode, event.rollout_percent, event.bundle_hash,
             event.draft_hash, json.dumps([d.model_dump() for d in event.diff]), event.note,
             json.dumps(
-                [{"id": r.id, "mode": r.mode, "fingerprint": r.fingerprint} for r in event.rules]
+                [
+                    {"id": r.id, "mode": r.mode, "fingerprint": r.fingerprint}
+                    | ({"idle": True} if r.idle else {})
+                    for r in event.rules
+                ]
             ),
             event.cross_tenant, event.operator, event.becomes_active, event.abandoned_candidate,
             event.repin_floor, json.dumps(list(event.repin_drops)),
+            json.dumps([c.as_dict() for c in event.loosening]),
         )  # fmt: skip
 
     # ------------------------------------------------------------------ reads
@@ -1833,12 +1922,13 @@ class _ScopedPostgresLifecycle:
                 draft_hash=r["draft_hash"],
                 diff=tuple(DiffEntry(**d) for d in json.loads(r["diff"])), note=r["note"],
                 rules=tuple(
-                    RuleSnapshot(x["id"], x["mode"], x["fingerprint"])
+                    RuleSnapshot(x["id"], x["mode"], x["fingerprint"], x.get("idle", False))
                     for x in json.loads(r["rules"])
                 ),
                 cross_tenant=r["cross_tenant"], operator=r["operator"],
                 becomes_active=r["becomes_active"], abandoned_candidate=r["abandoned_candidate"],
                 repin_floor=r["repin_floor"], repin_drops=tuple(json.loads(r["repin_drops"])),
+                loosening=tuple(LooseningChange(**c) for c in json.loads(r["loosening"])),
             )
             for r in rows
         ]  # fmt: skip
@@ -1885,13 +1975,21 @@ class _ScopedPostgresLifecycle:
             await self._append(conn, event)
 
     async def set_percent(
-        self, tenant_id: str, percent: int, *, expected: LifecycleState, event: PublishEvent
+        self,
+        tenant_id: str,
+        percent: int,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         self._check(tenant_id)
         if event.tenant_id != tenant_id:
             raise ScopeMismatchError()
         async with self._conn() as conn:
             await self._locked(conn, tenant_id, expected)
+            if approval is not None:  # M8-06: spent in this transaction, or nothing is
+                await consume_approval(conn, tenant_id, approval)
             await conn.execute(
                 "UPDATE tenant_candidates SET rollout_percent = $2 WHERE tenant_id = $1",
                 tenant_id, percent,
@@ -1930,13 +2028,21 @@ class _ScopedPostgresLifecycle:
             await self._append(conn, event)
 
     async def rollback(
-        self, tenant_id: str, target: int, *, expected: LifecycleState, event: PublishEvent
+        self,
+        tenant_id: str,
+        target: int,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         self._check(tenant_id)
         if event.tenant_id != tenant_id:
             raise ScopeMismatchError()
         async with self._conn() as conn:
             await self._locked(conn, tenant_id, expected)
+            if approval is not None:  # M8-06: spent in this transaction, or nothing is
+                await consume_approval(conn, tenant_id, approval)
             await self._verify(conn, tenant_id, target)  # it loads and verifies before the move
             await self._point_active(conn, tenant_id, target, expected.active)
             await conn.execute("DELETE FROM tenant_candidates WHERE tenant_id = $1", tenant_id)
@@ -1950,6 +2056,7 @@ class _ScopedPostgresLifecycle:
         *,
         expected: LifecycleState,
         event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         self._check(tenant_id)
         if event.tenant_id != tenant_id:
@@ -1958,6 +2065,8 @@ class _ScopedPostgresLifecycle:
         version = parsed.bundle.version
         async with self._conn() as conn:
             await self._locked(conn, tenant_id, expected)
+            if approval is not None:  # M8-06
+                await consume_approval(conn, tenant_id, approval)
             created = await conn.fetchval(
                 "INSERT INTO policy_bundle_versions (tenant_id, version, document, bundle_hash) "
                 "VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, version) DO NOTHING "

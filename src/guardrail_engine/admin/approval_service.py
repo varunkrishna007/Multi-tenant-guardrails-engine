@@ -22,6 +22,12 @@ finds the approval, persists an expiry it finds, and refuses a missing, pending,
 expired, stale or used approval with its own code. The approval is then consumed by the
 lifecycle store in the publish's own transaction, which checks it again against the locked row.
 
+**Agents with a loosening** (M8-06). Where there is a registrar, a request holds each agent that
+the draft or candidate gives a loosening, with its caller setting and keys: whoever holds such a
+key gets the loosening, so the approver reads them. A change to any of that makes the approval
+stale, at approval and at use, and the lifecycle store reads them once more in the step that
+consumes it.
+
 **A draft edit cancels the approvals for the old draft** (:meth:`ApprovalService.draft_changed`,
 called by the draft service after every draft write). The cancellation is housekeeping and an
 audit line; safety never depends on it, because an approval is checked against the draft hash at
@@ -35,11 +41,14 @@ the existing alert sink plus a class A ``notified`` event.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+from guardrail_engine.admin.agent_profiles import AgentProfileChecks
 from guardrail_engine.admin.approvals import (
+    ACTIONS,
     APPROVAL_ID_PATTERN,
     APPROVAL_TTL,
     STATUSES,
@@ -52,6 +61,7 @@ from guardrail_engine.admin.approvals import (
     ApprovalStaleError,
     ApprovalUse,
     InvalidApprovalQueryError,
+    LoosenedAgent,
     OperatorApprovalError,
     ScopedApprovalStores,
     SelfApprovalError,
@@ -66,7 +76,12 @@ from guardrail_engine.admin.approvals import (
     parse_list_limit,
 )
 from guardrail_engine.admin.drafts import ScopedDraftStores
-from guardrail_engine.admin.lifecycle import NoCandidateError, ScopedLifecycleStores
+from guardrail_engine.admin.lifecycle import (
+    AlreadyActiveError,
+    NoCandidateError,
+    NotPreviouslyActiveError,
+    ScopedLifecycleStores,
+)
 from guardrail_engine.admin.service import (
     DecisionError,
     DraftConflictError,
@@ -89,6 +104,8 @@ from guardrail_engine.gateway.sinks import (
 )
 from guardrail_engine.guard.tenants import TenantDirectory, TenantProfile
 from guardrail_engine.policy.json_document import parse_json_text
+from guardrail_engine.policy.loosening import gained_loosenings
+from guardrail_engine.store.port import VersionNotFoundError
 from guardrail_engine.tenant_scope import TenantScope
 
 logger = logging.getLogger(__name__)
@@ -97,17 +114,18 @@ REQUEST = ("POST", "/v1/tenants/{tid}/guardrails/draft/approvals")
 APPROVE = ("POST", "/v1/tenants/{tid}/guardrails/draft/approvals/{id}/approve")
 LIST = ("GET", "/v1/tenants/{tid}/guardrails/draft/approvals")
 
-_REQUEST_FIELDS = {"action"}
+_REQUEST_FIELDS = {"action", "version"}
 
 
 def _bad(code: str, path: str, message: str) -> DraftInvalidError:
     return DraftInvalidError([DraftError(code, path, message)])
 
 
-def parse_request(body: bytes) -> str:
-    """``{"action"?: "publish" | "promote"}`` (default ``publish``), strictly."""
+def parse_request(body: bytes) -> tuple[str, int | None]:
+    """``{"action"?: "publish" | "promote" | "rollback", "version"?}`` (default ``publish``),
+    strictly: the action, and for a rollback the version to go back to."""
     if not body.strip():
-        return "publish"
+        return "publish", None
     doc, problems = parse_json_text(body)
     if problems:
         raise DraftInvalidError(_convert(problems))
@@ -118,11 +136,17 @@ def parse_request(body: bytes) -> str:
         for extra in sorted(set(doc) - _REQUEST_FIELDS)
     ]
     action = doc.get("action", "publish")
-    if action not in ("publish", "promote"):
-        errors.append(DraftError("approval.action", "$.action", "publish or promote"))
+    if action not in ACTIONS:
+        errors.append(DraftError("approval.action", "$.action", "publish, promote or rollback"))
+    version = doc.get("version")
+    if action == "rollback":
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            errors.append(DraftError("approval.version", "$.version", "the version to go to"))
+    elif "version" in doc:
+        errors.append(DraftError("approval.version", "$.version", "only for a rollback"))
     if errors:
         raise DraftInvalidError(errors)
-    return str(action)
+    return str(action), version
 
 
 class ApprovalService:
@@ -136,7 +160,11 @@ class ApprovalService:
         alerts: AlertSink | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         require_issuer: bool = False,
+        agent_profiles: AgentProfileChecks | None = None,
     ) -> None:
+        """``agent_profiles``: the publish service's checks (M8-06). With a registrar there and
+        none here, no version that gives a registered agent a loosening can be approved."""
+        self._agent_profiles = agent_profiles
         self._approvals = approvals
         self._drafts = drafts
         self._lifecycle = lifecycle
@@ -156,6 +184,18 @@ class ApprovalService:
         if profile is None:
             raise TenantUnavailableError()
         return profile
+
+    async def _loosened(
+        self, scope: TenantScope, document: dict | None
+    ) -> tuple[LoosenedAgent, ...]:
+        """The agents ``document`` gives a loosening, as the registry has them now."""
+        if self._agent_profiles is None or document is None:
+            return ()
+        ids = self._agent_profiles.loosened_ids(document)
+        return () if ids is None else await self._agent_profiles.keys_of(scope, ids)
+
+    async def _version_document(self, scope: TenantScope, version: int) -> dict | None:
+        return await self._lifecycle.scoped(scope).document(scope.tenant_id, version)
 
     @staticmethod
     def _event(
@@ -210,6 +250,28 @@ class ApprovalService:
             )  # fmt: skip
         return version, hashes[-1]
 
+    async def _rollback_binding(self, scope: TenantScope, version: int) -> tuple[str, dict | None]:
+        """The target's bundle hash and document, for a rollback's approval. Raises what the
+        rollback would for a target it can't go to, and :class:`ApprovalNotRequiredError` for
+        one that gives no agent a loosening it doesn't have now: that takes one person."""
+        store = self._lifecycle.scoped(scope)
+        state = await store.state(scope.tenant_id)
+        known = {v.version: v.bundle_hash for v in await store.versions(scope.tenant_id)}
+        if version not in known:
+            raise VersionNotFoundError(scope.tenant_id, version)
+        if state.active == version:
+            raise AlreadyActiveError()
+        events = await store.events(scope.tenant_id)
+        if not any(e.becomes_active and e.version == version for e in events):
+            raise NotPreviouslyActiveError()
+        running = (
+            None if state.active is None else await self._version_document(scope, state.active)
+        )
+        document = await self._version_document(scope, version)
+        if not gained_loosenings(running, document):
+            raise ApprovalNotRequiredError()
+        return known[version], document
+
     # ------------------------------------------------------------------ request
 
     async def request(
@@ -220,12 +282,13 @@ class ApprovalService:
         if_match: str | None,
     ) -> Approval:
         """Ask for an approval of the draft (``publish``, tied to the draft's hash: send the
-        draft's ETag in ``If-Match``) or of the candidate's promotion to enforce (``promote``)."""
+        draft's ETag in ``If-Match``), of the candidate's promotion to enforce (``promote``), or
+        of a ``rollback`` that gives an agent a loosening the active version doesn't."""
         scope = _scope_of(decision, REQUEST)
         self._check_actor(principal)
         if principal.service_account:  # a machine can't be one of the two people
             raise ServiceAccountRequestError()
-        action = parse_request(body)
+        action, target = parse_request(body)
         profile = await self._profile(scope)
         if not approval_required(profile):
             raise ApprovalNotRequiredError()
@@ -239,13 +302,19 @@ class ApprovalService:
             if not _if_match_ok(if_match, draft.etag):
                 raise DraftConflictError(draft.etag)
             draft_hash = draft.etag.strip('"')
-        else:
+            document = json.loads(draft.document)
+        elif action == "promote":
             version, draft_hash = await self._candidate_binding(scope)
+            document = await self._version_document(scope, version)
+        else:
+            assert target is not None  # parse_request requires it
+            version = target
+            draft_hash, document = await self._rollback_binding(scope, version)
         now = self._clock()
         approval = Approval(
             id=new_approval_id(), tenant_id=scope.tenant_id, action=action, draft_hash=draft_hash,
             version=version, requested_by=principal.actor, requested_at=now,
-            expires_at=now + APPROVAL_TTL,
+            expires_at=now + APPROVAL_TTL, loosened=await self._loosened(scope, document),
         )  # fmt: skip
         event = self._event(approval, decision, principal, "requested", now, action)
         await self._approvals.scoped(scope).request(scope.tenant_id, approval, event)
@@ -288,20 +357,36 @@ class ApprovalService:
         approval: Approval,
         now: datetime,
     ) -> None:
-        """An approval for a draft that has changed (or a candidate that is gone) isn't granted:
-        it is cancelled, and the request is refused as stale."""
+        """An approval for a draft that has changed (or a candidate that is gone), or that
+        names an agent that has changed, isn't granted: it is cancelled, and the request is
+        refused as stale."""
+        document = None
         if approval.action == "publish":
             draft = await self._drafts.scoped(scope).get(scope.tenant_id)
             current = None if draft is None else draft.etag.strip('"')
             stale = current != approval.draft_hash
-        else:
+            if not stale:
+                document = json.loads(draft.document)
+        elif approval.action == "promote":
             try:
                 binding = await self._candidate_binding(scope)
             except (NoCandidateError, DraftInvalidError):
                 binding = None
             stale = binding != (approval.version, approval.draft_hash)
+            if not stale:
+                document = await self._version_document(scope, binding[0])
+        else:
+            assert approval.version is not None
+            try:
+                found, document = await self._rollback_binding(scope, approval.version)
+            except (AlreadyActiveError, NotPreviouslyActiveError, ApprovalNotRequiredError):
+                found = None
+            stale = found != approval.draft_hash
+        reason = "stale when approved"
+        if not stale and await self._loosened(scope, document) != approval.loosened:
+            stale, reason = True, "an agent it names changed"
         if stale:
-            await self._cancel_one(scope, decision, principal, approval, now, "stale when approved")
+            await self._cancel_one(scope, decision, principal, approval, now, reason)
             raise ApprovalStaleError()
 
     async def _cancel_one(
@@ -355,6 +440,7 @@ class ApprovalService:
         draft_hash: str,
         version: int | None,
         for_version: int | None = None,
+        loosened_ids: tuple[str, ...] | None = None,
     ) -> ApprovalUse:
         """The approval for a publish or promotion, ready for the lifecycle store to consume, or
         an error naming why not: not found, pending, cancelled, expired (persisted here, with its
@@ -368,10 +454,20 @@ class ApprovalService:
         use = ApprovalUse(
             approval_id, action, draft_hash, version, principal.actor, now,
             decision.cross_tenant, principal.platform_operator, principal.service_account,
-            for_version,
+            for_version, loosened_ids,
         )  # fmt: skip
         await self._expire(scope, decision, principal, approval, now, "when used")
         check_usable(approval, use)
+        if loosened_ids is not None:
+            found = (
+                ()
+                if self._agent_profiles is None
+                else await self._agent_profiles.keys_of(scope, loosened_ids)
+            )
+            if found != approval.loosened:
+                reason = "an agent it names changed"
+                await self._cancel_one(scope, decision, principal, approval, now, reason)
+                raise ApprovalStaleError()
         return use
 
     async def published_under_approval(self, scope: TenantScope, version: int) -> str | None:

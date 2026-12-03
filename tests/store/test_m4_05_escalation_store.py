@@ -197,6 +197,30 @@ async def test_the_candidate_rules_of_a_refusal_round_trip_and_never_change(stor
     assert (await stores.scoped().get(ACME, plain.id)).candidate_rules == ()
 
 
+async def test_an_items_agent_round_trips_and_never_changes(stores):
+    """M8-04, migration 058."""
+    named, plain = make_item(agent_id="ag_claims0001"), make_item(n=1)
+    assert await stores.scoped().insert(named) and await stores.scoped().insert(plain)
+    assert (await stores.scoped().get(ACME, named.id)).agent_id == "ag_claims0001"
+    assert (await stores.scoped().get(ACME, plain.id)).agent_id is None
+    if stores.kind != "postgres":
+        return
+    import asyncpg
+
+    for change, error in (
+        ("agent_id = 'ag_billing002'", asyncpg.exceptions.RestrictViolationError),
+        ("agent_id = NULL", asyncpg.exceptions.RestrictViolationError),
+    ):
+        with pytest.raises(error):
+            await stores.pg_env.pool.execute(
+                f"UPDATE escalation_items SET {change} WHERE tenant_id = $1 AND id = $2",
+                ACME,
+                named.id,
+            )
+    with pytest.raises(asyncpg.CheckViolationError):
+        await stores.scoped().insert(make_item(n=2, agent_id="not an agent"))
+
+
 async def test_listing_is_by_cursor_in_insertion_order_with_filters(stores):
     items = [make_item(n=i, created=NOW - DAY * (5 - i)) for i in range(5)]
     for i in items:

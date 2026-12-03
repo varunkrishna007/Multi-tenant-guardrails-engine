@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
 
 from guardrail_engine.audit.store import (
@@ -56,14 +57,14 @@ _INSERT_BATCH = """
 WITH ins AS (
     INSERT INTO decision_records
         (tenant_id, request_id, guard_point, ts, retain_until, record, decision, fired_rules,
-         latency_ms, input_tokens, bundle_version, record_key)
+         latency_ms, input_tokens, bundle_version, record_key, agent_id, agent_profile)
     SELECT t, req, gp, ts, ru, rec, dec,
            CASE WHEN fr = '' THEN '{}'::text[] ELSE string_to_array(fr, chr(31)) END,
-           lat, tok, ver, rk
+           lat, tok, ver, rk, ag, ap
     FROM unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::timestamptz[],
                 $6::text[], $7::text[], $8::text[], $9::real[], $10::integer[], $11::integer[],
-                $12::text[])
-         AS u(t, req, gp, ts, ru, rec, dec, fr, lat, tok, ver, rk)
+                $12::text[], $13::text[], $14::text[])
+         AS u(t, req, gp, ts, ru, rec, dec, fr, lat, tok, ver, rk, ag, ap)
     ON CONFLICT (tenant_id, record_key) WHERE record_key IS NOT NULL DO NOTHING
     RETURNING id, tenant_id, ts, record
 )
@@ -83,8 +84,9 @@ and so are its index rows; a record without one never conflicts."""
 def insert_columns(
     records: Sequence[AuditRecord], keys: Sequence[str | None] | None = None
 ) -> tuple[list[Any], ...]:
-    """The twelve column arrays of :data:`_INSERT_BATCH`, one element per record; the last is
-    each record's ``record_key`` (None when it has none)."""
+    """The fourteen column arrays of :data:`_INSERT_BATCH`, one element per record: the last
+    three are each record's ``record_key`` (None when it has none), agent and agent
+    profile."""
     return (
         [r.tenant_id for r in records],
         [r.request_id for r in records],
@@ -98,6 +100,8 @@ def insert_columns(
         [r.input_tokens for r in records],
         [r.bundle_version for r in records],
         list(keys) if keys is not None else [None] * len(records),
+        [r.agent_id for r in records],
+        [r.agent_profile for r in records],
     )
 
 
@@ -146,6 +150,16 @@ class PostgresDecisionStore:
             async with record_connection(self._pool, tenant_id) as conn:
                 await conn.execute(_INSERT_BATCH, *insert_columns(records, keys))
 
+    async def count_without_agent(self, scope: TenantScope, since: datetime, most: int) -> int:
+        """How many of the scope's tenant's records from ``since`` on name no agent, counted
+        up to ``most``."""
+        sql = (
+            "SELECT count(*) FROM (SELECT 1 FROM decision_records WHERE tenant_id = $1 "
+            "AND agent_id IS NULL AND ts >= $2 LIMIT $3) AS found"
+        )
+        async with tenant_connection(self._pool, scope, self._operator_pool) as conn:
+            return int(await conn.fetchval(sql, scope.tenant_id, since, most))
+
     async def page(
         self, scope: TenantScope, flt: DecisionFilter, limit: int, after: Position | None
     ) -> list[StoredDecision]:
@@ -164,6 +178,12 @@ class PostgresDecisionStore:
             order = "h.ts DESC, h.record_id DESC"
             where += ["h.tenant_id = $1", f"h.rule = ${len(args)}", "h.ts >= $2", "h.ts < $3"]
             key_ts, key_id = "h.ts", "h.record_id"
+        if flt.agent is not None:
+            args.append(flt.agent)
+            where.append(f"r.agent_id = ${len(args)}")
+        if flt.agent_profile is not None:
+            args.append(flt.agent_profile)
+            where.append(f"r.agent_profile = ${len(args)}")
         if flt.guard_point is not None:
             args.append(flt.guard_point)
             where.append(f"r.guard_point = ${len(args)}")

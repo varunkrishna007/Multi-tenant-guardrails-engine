@@ -33,6 +33,23 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from guardrail_engine.admin.agents import (
+    MAX_BODY_BYTES as MAX_AGENT_BODY_BYTES,
+)
+from guardrail_engine.admin.agents import (
+    AgentBusyError,
+    AgentLimitError,
+    AgentService,
+    AgentUnknownError,
+    ApprovalMismatchError,
+    AuthorityUnavailableError,
+    ChangeClosedError,
+    ChangeExpiredError,
+    ChangeStaleError,
+    ChangeUnknownError,
+    KeyUnknownError,
+    Outcome,
+)
 from guardrail_engine.admin.approval_service import ApprovalService
 from guardrail_engine.admin.approvals import (
     APPROVAL_ID_PATTERN,
@@ -91,6 +108,23 @@ from guardrail_engine.admin.golden import (
     GoldenSetNotFoundError,
     TooManyGoldenSetsError,
 )
+from guardrail_engine.admin.known_payees import (
+    ID_PATTERN as KNOWN_PAYEE_ID_PATTERN,
+)
+from guardrail_engine.admin.known_payees import (
+    MAX_BODY_BYTES as MAX_KNOWN_PAYEE_BODY_BYTES,
+)
+from guardrail_engine.admin.known_payees import (
+    AlreadyListedError,
+    KnownPayee,
+    KnownPayeeExpiredError,
+    KnownPayeeMismatchError,
+    KnownPayeeNotFoundError,
+    KnownPayeeNotPendingError,
+    KnownPayeeService,
+    KnownPayeesFullError,
+    KnownPayeesUnavailableError,
+)
 from guardrail_engine.admin.lifecycle import (
     AlreadyActiveError,
     ApprovalRequiredError,
@@ -98,6 +132,8 @@ from guardrail_engine.admin.lifecycle import (
     NoActiveVersionError,
     NoCandidateError,
     NotPreviouslyActiveError,
+    RollbackNeedsApprovalError,
+    ShareNeedsApprovalError,
     StateConflictError,
 )
 from guardrail_engine.admin.metrics import MetricsQueryError, MetricsService
@@ -132,6 +168,7 @@ from guardrail_engine.admin.repin_service import (
     WindowOpenError,
 )
 from guardrail_engine.admin.rollout import RolloutService
+from guardrail_engine.admin.run_store import RunStoreService
 from guardrail_engine.admin.service import (
     DecisionError,
     DraftInvalidError,
@@ -157,11 +194,15 @@ from guardrail_engine.admin.tool_registry import (
     ToolDescriptionChangedError,
     ToolDescriptionRejectedError,
     ToolInUseError,
+    ToolMapAdminReviewError,
+    ToolMoneyMapChangedError,
+    ToolMoneyMapDeleteError,
     ToolNotFoundError,
     ToolNotHeldError,
     ToolOperatorReviewError,
     ToolSelfReviewError,
     ToolService,
+    ToolServiceAccountReviewError,
     ToolVocabularyHoldError,
     TooManyToolsError,
     entry_json,
@@ -191,6 +232,7 @@ from guardrail_engine.escalation.model import (
     InvalidCursorError,
     InvalidQueryError,
     OperatorResolutionError,
+    RunReportFailedError,
     SelfResolutionError,
 )
 from guardrail_engine.escalation.service import (
@@ -199,6 +241,8 @@ from guardrail_engine.escalation.service import (
 from guardrail_engine.escalation.service import EscalationService, item_view
 from guardrail_engine.policy.json_document import parse_json_text
 from guardrail_engine.projects import NoDedicatedProject
+from guardrail_engine.registrar.model import CHANGE_ID_PATTERN as AGENT_CHANGE_ID_PATTERN
+from guardrail_engine.registrar.model import AgentChange, AgentRecord
 from guardrail_engine.store.port import OperatorPoolUnavailableError, VersionNotFoundError
 from guardrail_engine.store.verification import MAX_VERSION
 
@@ -207,6 +251,108 @@ logger = logging.getLogger(__name__)
 MAX_RULE_ID_CHARS = 128
 MAX_APPROVAL_BODY_BYTES = 4_096
 _APPROVAL_ID = re.compile(APPROVAL_ID_PATTERN)
+_AGENT_CHANGE_ID = re.compile(AGENT_CHANGE_ID_PATTERN)
+_KNOWN_PAYEE_ID = re.compile(KNOWN_PAYEE_ID_PATTERN)
+_KNOWN_PAYEE_ERRORS: dict[type[Exception], tuple[int, str, str]] = {
+    KnownPayeeNotFoundError: (404, "known_payee_not_found", ""),
+    KnownPayeeNotPendingError: (
+        409, "known_payee_not_pending", "only an entry that waits can be approved"
+    ),
+    KnownPayeeExpiredError: (
+        409, "known_payee_expired", "it waited more than 72 hours: add it again"
+    ),
+    AlreadyListedError: (409, "already_listed", "that payee is on the list, or waits there"),
+    KnownPayeeMismatchError: (
+        409, "known_payee_mismatch",
+        "the payee you typed isn't the one that was added; the refusal is in the trail",
+    ),
+    KnownPayeesFullError: (409, "known_payees_full", "the list holds no more entries"),
+    KnownPayeesUnavailableError: (
+        503, "known_payees_unavailable", "this deployment has no payee key, so it keeps no list"
+    ),
+}  # fmt: skip
+
+
+def _known_payee_json(entry: KnownPayee, status: str, counts: bool = False) -> dict[str, Any]:
+    """An entry as the Admin API shows it: never the payee, never its hash. ``counts``: active
+    under the payee key this deployment holds."""
+    return {
+        "id": entry.id,
+        "hint": entry.hint,
+        "label": entry.label,
+        "status": status,
+        "counts": counts,
+        "added_by": entry.added_by,
+        "added_at": entry.added_at.isoformat(),
+        "expires_at": None if entry.expires_at is None else entry.expires_at.isoformat(),
+        "approved_by": entry.approved_by,
+        "approved_at": None if entry.approved_at is None else entry.approved_at.isoformat(),
+    }
+
+
+_AGENT_ERRORS: dict[type[Exception], tuple[int, str, str | None]] = {
+    AgentUnknownError: (404, "agent_not_found", ""),
+    KeyUnknownError: (404, "key_not_found", ""),
+    ChangeUnknownError: (404, "change_not_found", ""),
+    ChangeClosedError: (409, "change_not_pending", "the change isn't waiting any more"),
+    ChangeExpiredError: (409, "change_expired", "it waited more than 72 hours: ask again"),
+    ChangeStaleError: (409, "change_stale", "the agent has changed since it was asked: ask again"),
+    ApprovalMismatchError: (
+        409, "approval_mismatch",
+        "the agent_id, caller and keys you named aren't those of the request: read it again",
+    ),
+    AgentLimitError: (409, "agent_limit", None),  # the service's own words, which name no value
+    AgentBusyError: (409, "agent_busy", "the agent kept changing: read it again"),
+}  # fmt: skip
+
+
+def _agent_json(record: AgentRecord) -> dict[str, Any]:
+    r = record.registration
+    return {
+        "agent_id": r.agent_id,
+        "client_id": r.client_id,
+        "name": record.name,
+        "caller": r.caller,
+        "enabled": r.enabled,
+        "keys": [
+            {
+                "thumbprint": k.key.thumbprint,
+                "algorithm": k.key.algorithm,
+                "removing": k.removing,
+            }
+            for k in record.keys
+        ],
+        "unfinished": record.unfinished,
+    }
+
+
+def _agent_change_json(change: AgentChange) -> dict[str, Any]:
+    return {
+        "id": change.id,
+        "kind": change.kind,
+        "agent_id": change.agent_id,
+        "name": change.name,
+        "caller": change.caller,
+        "keys": list(change.thumbprints),
+        "new_key": None if change.new_key is None else change.new_key.thumbprint,
+        "requested_by": change.requested_by,
+        "requested_at": change.requested_at.isoformat(),
+        "expires_at": change.expires_at.isoformat(),
+        "status": change.status,
+        "approved_by": change.approved_by,
+    }
+
+
+def _outcome(outcome: Outcome, made: int = 200) -> JSONResponse:
+    """The agent as changed, or 202 with the change that waits for a second person."""
+    if outcome.change is not None:
+        body = {"change": _agent_change_json(outcome.change)}
+        return JSONResponse(body, status_code=202, headers=_HEADERS)
+    assert outcome.agent is not None
+    body = {"agent": _agent_json(outcome.agent)}
+    return JSONResponse(body, status_code=made, headers=_HEADERS)
+
+
 MAX_FLOOR_VERSION = 1_000_000
 MAX_RELEASE_BODY_BYTES = 64_000
 JSON_TYPES = ("application/json", "application/merge-patch+json")
@@ -230,8 +376,11 @@ def _error(
     versions: list[dict[str, Any]] | None = None,
     compliant_versions: list[int] | None = None,
     headers: dict[str, str] | None = None,
+    agent_id: str | None = None,
 ) -> JSONResponse:
     body: dict[str, Any] = {"code": code, "message": message}
+    if agent_id is not None:
+        body["agent_id"] = agent_id
     if compliant_versions is not None:
         body["compliant_versions"] = compliant_versions
     if versions is not None:
@@ -256,31 +405,43 @@ def _draft_json(draft: StoredDraft) -> dict[str, Any]:
 
 def _validation_json(report: ValidationReport) -> dict[str, Any]:
     return {
+        **({} if report.agents is None else {"agents": report.agents}),
         "calibration": report.calibration,
         "draft_hash": report.draft_hash,
         "valid": report.valid,
         "errors": [{"code": e.code, "path": e.path, "message": e.message} for e in report.errors],
         "token_budget": report.token_budget,
         "price_usd_per_1m_input_tokens": report.price_usd_per_1m_input_tokens,
-        "guard_points": {
-            name: {
-                "enabled": g.enabled,
-                "question_count": g.question_count,
-                "question_budget": g.question_budget,
-                "questions": list(g.questions),
-                "max_content_tokens": g.max_content_tokens,
-                "tokens": {
-                    "content": g.content_api_tokens,
-                    "questions": g.question_api_tokens,
-                    "largest_call": g.api_tokens,
-                    "budget": g.token_budget,
-                    "within_budget": g.within_budget,
-                    "headroom": g.headroom_tokens,
-                },
-                "est_cost_usd_per_check": g.est_cost_usd_per_check,
+        "guard_points": {name: _guard_point_json(g) for name, g in report.guard_points.items()},
+        **(
+            {
+                "profile_guard_points": {
+                    owner: {name: _guard_point_json(g) for name, g in points.items()}
+                    for owner, points in report.profile_guard_points.items()
+                }
             }
-            for name, g in report.guard_points.items()
+            if report.profile_guard_points
+            else {}
+        ),
+    }
+
+
+def _guard_point_json(g: Any) -> dict[str, Any]:
+    return {
+        "enabled": g.enabled,
+        "question_count": g.question_count,
+        "question_budget": g.question_budget,
+        "questions": list(g.questions),
+        "max_content_tokens": g.max_content_tokens,
+        "tokens": {
+            "content": g.content_api_tokens,
+            "questions": g.question_api_tokens,
+            "largest_call": g.api_tokens,
+            "budget": g.token_budget,
+            "within_budget": g.within_budget,
+            "headroom": g.headroom_tokens,
         },
+        "est_cost_usd_per_check": g.est_cost_usd_per_check,
     }
 
 
@@ -298,11 +459,13 @@ def _calibration_run_json(report: Any) -> dict[str, Any]:
         "calls_without_usage": report.calls_without_usage,
         "scoring": report.scoring,
         "targets": report.targets,
+        **({} if report.profile is None else {"profile": report.profile}),
     }
 
 
 def _test_json(report: DraftTestReport) -> dict[str, Any]:
     return {
+        **({} if report.profile is None else {"profile": report.profile}),
         "draft_hash": report.draft_hash,
         "guard_point": report.guard_point,
         "results": [
@@ -337,6 +500,7 @@ def _result_json(result: PublishResult) -> dict[str, Any]:
         "mode": result.mode,
         "rollout_percent": result.rollout_percent,
         "state": result.state,
+        **({"warnings": list(result.warnings)} if result.warnings else {}),
     }
 
 
@@ -358,6 +522,16 @@ def _approval_json(a: Approval) -> dict[str, Any]:
         "expires_at": a.expires_at.isoformat(),
         "approved_by": a.approved_by,
         "approved_at": None if a.approved_at is None else a.approved_at.isoformat(),
+        **(
+            {
+                "loosened_agents": [
+                    {"agent_id": agent.agent_id, "caller": agent.caller, "keys": list(agent.keys)}
+                    for agent in a.loosened
+                ]
+            }
+            if a.loosened
+            else {}
+        ),
     }
 
 
@@ -376,6 +550,7 @@ def _version_json(v: VersionView) -> dict[str, Any]:
         "cross_tenant": v.cross_tenant,
         "operator": v.operator,
         "diff": [d.model_dump() for d in v.diff],
+        **({"loosening": [c.as_dict() for c in v.loosening]} if v.loosening else {}),
     }
 
 
@@ -390,6 +565,7 @@ def _golden_json(info: GoldenSetInfo, *, detail: bool = True) -> dict[str, Any]:
         "created_by": info.created_by,
         "examples": info.total,
         "quarantined": len(info.quarantined),
+        **({} if info.profile is None else {"profile": info.profile}),
     }
     if detail:
         body["counts"] = info.counts
@@ -421,6 +597,9 @@ def create_admin_app(
     approvals: ApprovalService | None = None,
     tiers: TierService | None = None,
     provider_health: ProviderHealthService | None = None,
+    agents: AgentService | None = None,
+    known_payees: KnownPayeeService | None = None,
+    run_store: RunStoreService | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Guardrail Admin API", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -563,6 +742,19 @@ def create_admin_app(
             return _error(409, "not_held", "only a held tool is reviewed")
         if isinstance(exc, ToolDescriptionChangedError):
             return _error(409, "description_changed", "the tool's description changed")
+        if isinstance(exc, ToolMoneyMapChangedError):
+            return _error(
+                409,
+                "money_map_changed",
+                "name the money_hash of the map under review; read the tool again",
+            )
+        if isinstance(exc, ToolMoneyMapDeleteError):
+            return _error(
+                409,
+                "money_map_needs_approval",
+                'this tool has a money map: remove it first ("money": null), which another '
+                "person approves",
+            )
         if isinstance(exc, ToolConflictError):
             return _error(409, "tool_changed", "the tool changed; read it again")
         if isinstance(exc, ToolVocabularyHoldError):
@@ -574,6 +766,14 @@ def create_admin_app(
             return _error(403, "operator_review", "a platform operator can't approve tenant tools")
         if isinstance(exc, ToolSelfReviewError):
             return _error(403, "self_review", "a different reviewer must approve it")
+        if isinstance(exc, ToolServiceAccountReviewError):
+            return _error(403, "service_account_approval", "a service account can't approve")
+        if isinstance(exc, ToolMapAdminReviewError):
+            return _error(
+                403,
+                "admin_required",
+                "changing or removing a money map needs approval from another guardrail_admin",
+            )
         if isinstance(exc, TooManyToolsError):
             return _error(409, "too_many_tools", f"at most {MAX_TOOLS} tools")
         if isinstance(exc, TemplateNotFoundError):
@@ -588,6 +788,11 @@ def create_admin_app(
             return _error(404, "escalation_not_found")
         if isinstance(exc, EscalationAlreadyResolvedError):
             return _error(409, "already_resolved", "the item was resolved already")
+        if isinstance(exc, RunReportFailedError):
+            return _error(
+                503, "run_report_failed",
+                "the decision is recorded and its run couldn't be told: send it again",
+            )  # fmt: skip
         if isinstance(exc, OperatorResolutionError):
             return _error(
                 403, "operator_resolution", "a platform operator can't resolve a tenant's items"
@@ -669,6 +874,21 @@ def create_admin_app(
             return _error(409, "already_active", "that version is the active one")
         if isinstance(exc, StateConflictError):
             return _error(409, "state_changed", "the versions changed; read them again")
+        if isinstance(exc, RollbackNeedsApprovalError):
+            return _error(
+                409,
+                "approval_required",
+                "this rollback gives an agent a loosening the active version doesn't, which "
+                'needs two-person approval for this tenant: ask for {"action": "rollback"}',
+            )
+        if isinstance(exc, ShareNeedsApprovalError):
+            return _error(
+                409,
+                "approval_required",
+                "raising the share of an enforce candidate that was published without an "
+                "approval needs two-person approval for this tenant: ask for "
+                '{"action": "promote"}, and send its approval_id with the new share',
+            )
         if isinstance(exc, ApprovalRequiredError):
             return _error(
                 409, "approval_required", "enforcing needs two-person approval for this tenant"
@@ -719,10 +939,22 @@ def create_admin_app(
             return _error(400, "invalid_query", f"bad value for {exc.field}")
         if isinstance(exc, OperatorApprovalError):
             return _error(
-                403, "operator_approval", "a platform operator can't approve a tenant's publish"
+                403, "operator_approval", "a platform operator can't approve for a tenant"
             )
         if isinstance(exc, VersionNotFoundError):
             return _error(404, "version_not_found")
+        if isinstance(exc, AuthorityUnavailableError):
+            return _error(
+                502, "authorization_server_unavailable",
+                "the change is recorded and isn't complete: an agent it lets in stays out, and "
+                "one it cuts off gets no context already. Send it again, or sync the agent",
+                agent_id=exc.agent_id,
+            )  # fmt: skip
+        if (named := _KNOWN_PAYEE_ERRORS.get(type(exc))) is not None:
+            return _error(named[0], named[1], named[2])
+        if (known := _AGENT_ERRORS.get(type(exc))) is not None:
+            status, code, message = known
+            return _error(status, code, str(exc) if message is None else message)
         if isinstance(exc, OperatorPoolUnavailableError):
             return _error(503, "operator_unavailable", "cross-tenant access is not configured")
         raise exc
@@ -1296,6 +1528,9 @@ def create_admin_app(
                     "quarantined": label.quarantined,
                 },
             }
+            if result.run_report_failed:
+                # M6-04: decided, and its run not told. Send the same resolution again.
+                answer["run_report"] = "failed"
             return JSONResponse(answer, headers=_HEADERS)
 
     @app.post("/v1/tenants/{tid}/guardrails/golden-sets")
@@ -1374,6 +1609,184 @@ def create_admin_app(
             approval = await approvals.approve(decision, principal, id)
             return JSONResponse(_approval_json(approval), headers=_HEADERS)
 
+    if agents is not None:
+        base = "/v1/tenants/{tid}/guardrails"
+
+        async def agent_call(
+            request: Request, tid: str, method: str, route: str
+        ) -> tuple[Principal, AuthzDecision]:
+            principal = await authenticate(request)
+            return principal, await authorize(principal, method, base + route, tid)
+
+        async def agent_body(request: Request) -> bytes:
+            return await read_body(request, MAX_AGENT_BODY_BYTES)
+
+        @app.get("/v1/tenants/{tid}/guardrails/agents")
+        @guarded
+        async def list_agents(request: Request, tid: str) -> Response:
+            _, decision = await agent_call(request, tid, "GET", "/agents")
+            items = [_agent_json(a) for a in await agents.list_agents(decision)]
+            return JSONResponse({"items": items}, headers=_HEADERS)
+
+        @app.post("/v1/tenants/{tid}/guardrails/agents")
+        @guarded
+        async def register_agent(request: Request, tid: str) -> Response:
+            principal, decision = await agent_call(request, tid, "POST", "/agents")
+            body = await agent_body(request)
+            return _outcome(await agents.register(decision, principal, body), made=201)
+
+        @app.get("/v1/tenants/{tid}/guardrails/agents/{agent_id}")
+        @guarded
+        async def read_agent(request: Request, tid: str, agent_id: str) -> Response:
+            _, decision = await agent_call(request, tid, "GET", "/agents/{agent_id}")
+            record = await agents.get(decision, agent_id)
+            return JSONResponse({"agent": _agent_json(record)}, headers=_HEADERS)
+
+        @app.post("/v1/tenants/{tid}/guardrails/agents/{agent_id}/enable")
+        @guarded
+        async def enable_agent(request: Request, tid: str, agent_id: str) -> Response:
+            route = "/agents/{agent_id}/enable"
+            principal, decision = await agent_call(request, tid, "POST", route)
+            return _outcome(await agents.enable(decision, principal, agent_id))
+
+        @app.post("/v1/tenants/{tid}/guardrails/agents/{agent_id}/disable")
+        @guarded
+        async def disable_agent(request: Request, tid: str, agent_id: str) -> Response:
+            route = "/agents/{agent_id}/disable"
+            principal, decision = await agent_call(request, tid, "POST", route)
+            record = await agents.disable(decision, principal, agent_id)
+            return _outcome(Outcome(agent=record))
+
+        @app.post("/v1/tenants/{tid}/guardrails/agents/{agent_id}/sync")
+        @guarded
+        async def sync_agent(request: Request, tid: str, agent_id: str) -> Response:
+            route = "/agents/{agent_id}/sync"
+            principal, decision = await agent_call(request, tid, "POST", route)
+            return _outcome(Outcome(agent=await agents.sync(decision, principal, agent_id)))
+
+        @app.put("/v1/tenants/{tid}/guardrails/agents/{agent_id}/caller")
+        @guarded
+        async def set_agent_caller(request: Request, tid: str, agent_id: str) -> Response:
+            route = "/agents/{agent_id}/caller"
+            principal, decision = await agent_call(request, tid, "PUT", route)
+            body = await agent_body(request)
+            return _outcome(await agents.set_caller(decision, principal, agent_id, body))
+
+        @app.post("/v1/tenants/{tid}/guardrails/agents/{agent_id}/keys")
+        @guarded
+        async def add_agent_key(request: Request, tid: str, agent_id: str) -> Response:
+            route = "/agents/{agent_id}/keys"
+            principal, decision = await agent_call(request, tid, "POST", route)
+            body = await agent_body(request)
+            return _outcome(await agents.add_key(decision, principal, agent_id, body))
+
+        @app.delete("/v1/tenants/{tid}/guardrails/agents/{agent_id}/keys/{thumbprint}")
+        @guarded
+        async def remove_agent_key(
+            request: Request, tid: str, agent_id: str, thumbprint: str
+        ) -> Response:
+            route = "/agents/{agent_id}/keys/{thumbprint}"
+            principal, decision = await agent_call(request, tid, "DELETE", route)
+            record = await agents.remove_key(decision, principal, agent_id, thumbprint)
+            return _outcome(Outcome(agent=record))
+
+        @app.get("/v1/tenants/{tid}/guardrails/agent-changes")
+        @guarded
+        async def list_agent_changes(request: Request, tid: str) -> Response:
+            _, decision = await agent_call(request, tid, "GET", "/agent-changes")
+            q = request.query_params
+            page = await agents.list_changes(
+                decision, status=q.get("status"), cursor=q.get("cursor"), limit=q.get("limit")
+            )
+            body = {
+                "items": [_agent_change_json(c) for c in page.items],
+                "next_cursor": page.next_cursor,
+            }
+            return JSONResponse(body, headers=_HEADERS)
+
+        @app.post("/v1/tenants/{tid}/guardrails/agent-changes/{id}/approve")
+        @guarded
+        async def approve_agent_change(request: Request, tid: str, id: str) -> Response:
+            route = "/agent-changes/{id}/approve"
+            principal, decision = await agent_call(request, tid, "POST", route)
+            if not _AGENT_CHANGE_ID.fullmatch(id):
+                raise _Reply(_error(404, "change_not_found"))
+            body = await agent_body(request)
+            record = await agents.approve(decision, principal, id, body)
+            return _outcome(Outcome(agent=record))
+
+        @app.post("/v1/tenants/{tid}/guardrails/agent-changes/{id}/cancel")
+        @guarded
+        async def cancel_agent_change(request: Request, tid: str, id: str) -> Response:
+            route = "/agent-changes/{id}/cancel"
+            principal, decision = await agent_call(request, tid, "POST", route)
+            if not _AGENT_CHANGE_ID.fullmatch(id):
+                raise _Reply(_error(404, "change_not_found"))
+            await agents.cancel(decision, principal, id)
+            return JSONResponse({"id": id, "status": "cancelled"}, headers=_HEADERS)
+
+    if run_store is not None:
+        run_store_route = "/v1/tenants/{tid}/guardrails/run-store"
+
+        @app.get(run_store_route)
+        @guarded
+        async def get_run_store(request: Request, tid: str) -> Response:
+            principal = await authenticate(request)
+            decision = await authorize(principal, "GET", run_store_route, tid)
+            found = await run_store.status(decision)
+            return JSONResponse(
+                {
+                    "record_complete_since": found.record_complete_since,
+                    "held_until": found.held_until,
+                    "longest_window_hours": found.longest_window_hours,
+                },
+                headers=_HEADERS,
+            )
+
+    if known_payees is not None:
+        payees_base = "/v1/tenants/{tid}/guardrails/known-payees"
+
+        @app.get(payees_base)
+        @guarded
+        async def list_known_payees(request: Request, tid: str) -> Response:
+            principal = await authenticate(request)
+            decision = await authorize(principal, "GET", payees_base, tid)
+            items = [
+                _known_payee_json(e, s, counts)
+                for e, s, counts in await known_payees.list_entries(decision)
+            ]
+            return JSONResponse({"items": items}, headers=_HEADERS)
+
+        @app.post(payees_base)
+        @guarded
+        async def add_known_payee(request: Request, tid: str) -> Response:
+            principal = await authenticate(request)
+            decision = await authorize(principal, "POST", payees_base, tid)
+            body = await read_body(request, MAX_KNOWN_PAYEE_BODY_BYTES)
+            entry, status = await known_payees.add(decision, principal, body)
+            return JSONResponse(_known_payee_json(entry, status), status_code=201, headers=_HEADERS)
+
+        @app.post(payees_base + "/{id}/approve")
+        @guarded
+        async def approve_known_payee(request: Request, tid: str, id: str) -> Response:
+            principal = await authenticate(request)
+            decision = await authorize(principal, "POST", payees_base + "/{id}/approve", tid)
+            if not _KNOWN_PAYEE_ID.fullmatch(id):
+                raise _Reply(_error(404, "known_payee_not_found"))
+            body = await read_body(request, MAX_KNOWN_PAYEE_BODY_BYTES)
+            entry, status = await known_payees.approve(decision, principal, id, body)
+            return JSONResponse(_known_payee_json(entry, status, True), headers=_HEADERS)
+
+        @app.delete(payees_base + "/{id}")
+        @guarded
+        async def remove_known_payee(request: Request, tid: str, id: str) -> Response:
+            principal = await authenticate(request)
+            decision = await authorize(principal, "DELETE", payees_base + "/{id}", tid)
+            if not _KNOWN_PAYEE_ID.fullmatch(id):
+                raise _Reply(_error(404, "known_payee_not_found"))
+            await known_payees.remove(decision, principal, id)
+            return JSONResponse({"id": id, "status": "removed"}, headers=_HEADERS)
+
     @app.post("/v1/tenants/{tid}/guardrails/draft/publish")
     @guarded
     async def publish_draft(request: Request, tid: str) -> Response:
@@ -1402,7 +1815,8 @@ def create_admin_app(
         )
         if not v.isdigit() or not 1 <= int(v) <= MAX_VERSION:
             raise _Reply(_error(404, "version_not_found"))
-        result = await publisher.rollback(decision, principal, int(v))
+        body = await read_body(request, MAX_APPROVAL_BODY_BYTES) if _has_body(request) else b""
+        result = await publisher.rollback(decision, principal, int(v), body)
         return JSONResponse(_result_json(result), headers=_HEADERS)
 
     @app.patch("/v1/tenants/{tid}/guardrails/candidate")

@@ -60,6 +60,11 @@ floor version, so a past decision can be explained from its own record.
   (p95 0.10) applies; the plateau method of the R7 amendment is the floor's calibration and is not
   used here (B2 as written, decided for this job).
 
+**Agent profiles** (M8-06). A [profile's own
+rules](m8-06-agent-profiles.md#evidence-calibration-and-the-gates) are measured on that
+profile's golden sets, under its questions. The pool, the job (`"profile"`), the suggestions and
+both gates below go by profile.
+
 ## The job (`POST /draft/calibrate`, `guardrail_reviewer`)
 
 `{"guard_point": ...}`: scores up to 50 examples that have no stored score at that guard point

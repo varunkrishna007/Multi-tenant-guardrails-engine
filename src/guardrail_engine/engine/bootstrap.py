@@ -73,14 +73,15 @@ from guardrail_engine.policy.diff import (
 from guardrail_engine.policy.diff import (
     url_field_paths as url_field_paths,
 )
+from guardrail_engine.policy.loosening import LooseningChange
 
 logger = logging.getLogger(__name__)
 
 ADMIN_AUDIT_LOGGER = "guardrail_engine.audit.class_a"
 BOOTSTRAP_ACTOR = "bootstrap"
-BOOTSTRAP_EVENT_SCHEMA_VERSION = 2
+BOOTSTRAP_EVENT_SCHEMA_VERSION = 3
 """2 (M1 integration): adds ``test_overrides``. A version 1 event is a version 2 event with
-none."""
+none. 3 (M8-06): adds ``loosening``."""
 
 
 class BootstrapRefusedError(PermissionError):
@@ -118,6 +119,8 @@ class BootstrapPublishEvent(_Frozen):
     diff: tuple[DiffEntry, ...]
     """From the previously active document (an empty object if none) to the new one, with
     URL fields summarised (:func:`bundle_diff`)."""
+    loosening: tuple[LooseningChange, ...] = ()
+    """The agents whose loosening this changes (M8-06), beside the diff."""
     at: datetime
     test_overrides: tuple[str, ...] = ()
     """The test-only overrides the engine was built with (``nonce_source``, ``pii_detector``;

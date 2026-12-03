@@ -115,6 +115,7 @@ class EscalationWebhookSink:
             "escalation": {
                 "id": notice.item_id,
                 "tenant_id": notice.tenant_id,
+                "agent_id": notice.agent_id,
                 "guard_point": notice.guard_point,
                 "reason": notice.reason,
                 "created_at": int(notice.created_at),

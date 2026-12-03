@@ -3,8 +3,10 @@
 **Parameters** (``GET /v1/tenants/{tid}/guardrails/decisions``): ``from`` and ``to`` (ISO 8601
 with a time zone; default the last 24 hours; at most 31 days apart, ``to`` exclusive),
 ``rule`` (a rule key that fired), ``decision`` (allow, escalate, block, forbidden),
-``guard_point``, ``limit`` (1 to 200, default 50) and ``cursor`` (the ``next_cursor`` of the
-page before). Anything else, or a bad value, is refused with the field named.
+``guard_point``, ``agent`` (an agent id, M8-04), ``agent_profile`` (a profile's name, M8-06),
+``limit`` (1 to 200, default 50) and ``cursor``
+(the ``next_cursor`` of the page before). Anything else, or a bad value, is refused with the
+field named.
 
 **What a record shows.** The stored record is the engine's whole audit record. The response is a
 projection of it, and it never carries the floor, or what is derived from it:
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from guardrail_engine.agent_ids import is_valid_agent_id
 from guardrail_engine.audit.store import (
     DECISIONS,
     DecisionFilter,
@@ -34,13 +37,16 @@ from guardrail_engine.audit.store import (
     decode_cursor,
     encode_cursor,
 )
+from guardrail_engine.policy.schema import PROFILE_NAME_PATTERN
 
 DEFAULT_WINDOW = timedelta(hours=24)
 MAX_WINDOW = timedelta(days=31)
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_TEXT = 128
-PARAMETERS = frozenset({"from", "to", "rule", "decision", "guard_point", "limit", "cursor"})
+PARAMETERS = frozenset(
+    {"from", "to", "rule", "decision", "guard_point", "agent", "agent_profile", "limit", "cursor"}
+)
 SHOWN_LAYERS = ("tenant", "pack")
 """Layers whose probability and thresholds an auditor sees: the tenant's own rules and the
 packs it enabled. The floor shows key, action and mode when it fired, nothing more."""
@@ -111,7 +117,15 @@ def parse_query(params: Mapping[str, str], now: datetime) -> DecisionQuery:
             after = decode_cursor(params["cursor"])
         except InvalidCursorError:
             raise BadParameterError("cursor", "not a cursor this service issued") from None
-    flt = DecisionFilter(start, end, _text(params, "rule"), decision, _text(params, "guard_point"))
+    agent = _text(params, "agent")
+    if agent is not None and not is_valid_agent_id(agent):
+        raise BadParameterError("agent", "an agent id")
+    profile = _text(params, "agent_profile")
+    if profile is not None and not PROFILE_NAME_PATTERN.fullmatch(profile):
+        raise BadParameterError("agent_profile", "an agent profile's name")
+    flt = DecisionFilter(
+        start, end, _text(params, "rule"), decision, _text(params, "guard_point"), agent, profile
+    )
     return DecisionQuery(flt, limit, after)
 
 
@@ -150,6 +164,8 @@ def present(record: dict[str, Any], hidden: frozenset[str] | None) -> dict[str, 
         "request_id": record["request_id"],
         "ts": record["ts"],
         "guard_point": record["guard_point"],
+        "agent_id": record.get("agent_id"),
+        "agent_profile": record.get("agent_profile"),
         "decision": record["decision"],
         "reason": record["reason"],
         "retryable": record["retryable"],

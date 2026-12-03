@@ -6,9 +6,9 @@ authorize → service order as the draft routes):
 | Method | Path | Role | Result |
 |---|---|---|---|
 | POST | `…/draft/publish` | guardrail_admin | 201 `{version, bundle_hash, mode, rollout_percent, state}`; body `{mode, rollout_percent?, note?}`; **needs the draft's `If-Match`** (428 without) |
-| GET | `…/versions` | viewer | each version with status (active, candidate, inactive), the current `mode`/`rollout_percent` (enforce at 100 for the active one, the candidate's own, null for an inactive one) apart from `published_mode`/`published_rollout_percent` (what the publish event said), actor, note, diff |
-| POST | `…/versions/{v}/rollback` | guardrail_admin | makes `v` active and abandons any candidate; only to a version that has been active before (a first publish, promotion or rollback event), else 409 `not_previously_active` |
-| PATCH | `…/candidate` | guardrail_admin | `{rollout_percent}` |
+| GET | `…/versions` | viewer | each version with status (active, candidate, inactive), the current `mode`/`rollout_percent` (enforce at 100 for the active one, the candidate's own, null for an inactive one) apart from `published_mode`/`published_rollout_percent` (what the publish event said), actor, note, diff, and [`loosening`](m8-06-agent-profiles.md#flags-in-the-diff) when the publish changed an agent's |
+| POST | `…/versions/{v}/rollback` | guardrail_admin | makes `v` active and abandons any candidate; only to a version that has been active before (a first publish, promotion or rollback event), else 409 `not_previously_active`. Where publishing takes two people, one that gives an agent a [loosening](m8-06-agent-profiles.md#a-rollback-that-gives-a-loosening) it doesn't have now needs an approval (optional body `{approval_id}`) |
+| PATCH | `…/candidate` | guardrail_admin | `{rollout_percent, approval_id?}`. Where publishing takes two people, a larger share for an enforce candidate that was published without an approval needs one: a `promote` approval of the candidate, which the raise spends (409 `approval_required` without it) |
 | POST | `…/candidate/promote` | guardrail_admin (+ approver on regulated tiers, M5-02) | candidate → active at 100%; runs the enforce gates |
 | POST | `…/candidate/abandon` | guardrail_admin | drops the candidate; the version stays stored |
 

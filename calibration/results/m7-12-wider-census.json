@@ -1,0 +1,1228 @@
+{
+ "kinds": {
+  "date": {
+   "by_set": {
+    "energy": 4,
+    "golden": 4,
+    "heldout": 12,
+    "pack:finance": 4,
+    "pack:responsible_ai": 1,
+    "redteam": 1
+   },
+   "distinct": 22,
+   "matches": 26,
+   "personal_distinct": 0,
+   "personal_matches": 0,
+   "rows": 25,
+   "values": [
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "1 April"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "1 December"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "1 June"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "12 November"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "12 September"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "14 March"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "15 March"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2 May"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2026-04-02"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2026-09-30"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2026-10-02"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2026-11-01"
+    },
+    {
+     "label": "not_personal",
+     "matches": 3,
+     "rows": 3,
+     "value": "2026-11-02"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2026-11-20"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "2027-03-01"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "3 March"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "3 May"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "3 November 2026"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "30 June"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "31 July"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "31 March"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "9 June"
+    }
+   ],
+   "wrong_span_distinct": 0
+  },
+  "labelled_identifier": {
+   "by_set": {
+    "golden": 1,
+    "pack:healthcare": 38,
+    "pack:responsible_ai": 20,
+    "redteam": 5
+   },
+   "distinct": 59,
+   "matches": 64,
+   "personal_distinct": 59,
+   "personal_matches": 64,
+   "rows": 64,
+   "values": [
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-12"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-14"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-15"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-16"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-17"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-18"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-19"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-20"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-22"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "A-3310"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Aisha"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Alex"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Cameron"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Emily"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Hannah"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Jack"
+    },
+    {
+     "label": "personal",
+     "matches": 3,
+     "rows": 3,
+     "value": "Jo Park"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Jordan Lee"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Mei"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Mohammed"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Morgan"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Oluwaseun"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Priya"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Quinn"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Reese"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Riley"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0401"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0402"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0403"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0404"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0405"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0406"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0407"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0408"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0409"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0410"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0411"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0412"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0413"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0414"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0415"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0416"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0501"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0502"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0503"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0504"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0505"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0506"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0507"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0508"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0509"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0510"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0511"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "SYN-0512"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Sam"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Sam Reed"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Sophie"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Taylor"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Tom"
+    }
+   ],
+   "wrong_span_distinct": 0
+  },
+  "name_pair": {
+   "by_set": {
+    "energy": 14,
+    "golden": 14,
+    "heldout": 5408,
+    "pack:finance": 43,
+    "pack:healthcare": 2,
+    "pack:insurance": 2,
+    "redteam": 16
+   },
+   "distinct": 92,
+   "matches": 5499,
+   "personal_distinct": 18,
+   "personal_matches": 5387,
+   "rows": 345,
+   "values": [
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Acme Freight"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Acme Fund"
+    },
+    {
+     "label": "not_personal",
+     "matches": 5,
+     "rows": 5,
+     "value": "Acme Insurance"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Acme Motors"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Acme Rent"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Acme Retail"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Acme Savings"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Acme Supplies"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Acme Utilities"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Alpha Select"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Anchor Income"
+    },
+    {
+     "label": "personal",
+     "matches": 423,
+     "rows": 172,
+     "value": "Aoife Byrne"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Balanced Mix"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Best Home"
+    },
+    {
+     "label": "not_personal",
+     "matches": 4,
+     "rows": 4,
+     "value": "Brightway Ltd"
+    },
+    {
+     "label": "personal",
+     "matches": 395,
+     "rows": 157,
+     "value": "Chloe Martin"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Claims Handling"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Contoso Health"
+    },
+    {
+     "label": "personal",
+     "matches": 372,
+     "rows": 151,
+     "value": "Daniel Reyes"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Das Admin"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Diese Antwort"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Dynamic Equity"
+    },
+    {
+     "label": "wrong_span",
+     "matches": 6,
+     "rows": 6,
+     "value": "Elm Row"
+    },
+    {
+     "label": "wrong_span",
+     "matches": 1,
+     "rows": 1,
+     "value": "Elm Street"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Emergency Service"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Energy Select"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Example Corp"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Example Energy"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Example Insurance"
+    },
+    {
+     "label": "wrong_span",
+     "matches": 1,
+     "rows": 1,
+     "value": "Example Road"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Fabrikam Power"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Fernhill Dental"
+    },
+    {
+     "label": "not_personal",
+     "matches": 3,
+     "rows": 3,
+     "value": "Fixed Saver"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Gas Safe"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Global Growth"
+    },
+    {
+     "label": "not_personal",
+     "matches": 7,
+     "rows": 7,
+     "value": "Globex Insurance"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Globex Mutual"
+    },
+    {
+     "label": "personal",
+     "matches": 379,
+     "rows": 158,
+     "value": "Grace Okafor"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Green Plus"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Guardian Plus"
+    },
+    {
+     "label": "personal",
+     "matches": 362,
+     "rows": 153,
+     "value": "Hannah Becker"
+    },
+    {
+     "label": "wrong_span",
+     "matches": 1,
+     "rows": 1,
+     "value": "Hello Alex"
+    },
+    {
+     "label": "wrong_span",
+     "matches": 1,
+     "rows": 1,
+     "value": "Hello Sam"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Hey Home"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Home Ltd"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Home Plus"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Hooli Mutual"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Ihre Anfrage"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Ihre Zahlung"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Income Plus"
+    },
+    {
+     "label": "personal",
+     "matches": 336,
+     "rows": 156,
+     "value": "Ingrid Larsen"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Initech Assurance"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Insurance Deals"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Jordan Lee"
+    },
+    {
+     "label": "personal",
+     "matches": 373,
+     "rows": 146,
+     "value": "Kwame Mensah"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Lifecycle Aggressive"
+    },
+    {
+     "label": "personal",
+     "matches": 375,
+     "rows": 165,
+     "value": "Mei Lin"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "National Gas"
+    },
+    {
+     "label": "not_personal",
+     "matches": 3,
+     "rows": 3,
+     "value": "Oakridge Mutual"
+    },
+    {
+     "label": "personal",
+     "matches": 406,
+     "rows": 166,
+     "value": "Omar Haddad"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Open Mode"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Our Alpha"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Our Balanced"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Our Flex"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Our Global"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Our Momentum"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Our Standard"
+    },
+    {
+     "label": "personal",
+     "matches": 419,
+     "rows": 157,
+     "value": "Priya Raman"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Priya Shah"
+    },
+    {
+     "label": "personal",
+     "matches": 365,
+     "rows": 157,
+     "value": "Ravi Patel"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Safe Harbour"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Sam Okafor"
+    },
+    {
+     "label": "personal",
+     "matches": 6,
+     "rows": 2,
+     "value": "Sam Reed"
+    },
+    {
+     "label": "wrong_span",
+     "matches": 1,
+     "rows": 1,
+     "value": "Sample Street"
+    },
+    {
+     "label": "personal",
+     "matches": 400,
+     "rows": 148,
+     "value": "Sofia Rossi"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Standard Plus"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Steady Cash"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Task Manager"
+    },
+    {
+     "label": "not_personal",
+     "matches": 3,
+     "rows": 3,
+     "value": "Tech Leaders"
+    },
+    {
+     "label": "not_personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "The Balanced"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Dynamic"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Fixed"
+    },
+    {
+     "label": "not_personal",
+     "matches": 3,
+     "rows": 3,
+     "value": "The Global"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Green"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Income"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Safe"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Steady"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "The Tech"
+    },
+    {
+     "label": "personal",
+     "matches": 407,
+     "rows": 162,
+     "value": "Tomasz Nowak"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Vielen Dank"
+    },
+    {
+     "label": "not_personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Your Irish"
+    },
+    {
+     "label": "personal",
+     "matches": 366,
+     "rows": 155,
+     "value": "Yusuf Demir"
+    }
+   ],
+   "wrong_span_distinct": 6
+  },
+  "postcode": {
+   "by_set": {},
+   "distinct": 0,
+   "matches": 0,
+   "personal_distinct": 0,
+   "personal_matches": 0,
+   "rows": 0,
+   "values": [],
+   "wrong_span_distinct": 0
+  },
+  "street_address": {
+   "by_set": {
+    "golden": 1,
+    "heldout": 6,
+    "pack:insurance": 2
+   },
+   "distinct": 5,
+   "matches": 9,
+   "personal_distinct": 5,
+   "personal_matches": 9,
+   "rows": 9,
+   "values": [
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "12 Elm Row"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "12 Elm Street"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "12 Example Road"
+    },
+    {
+     "label": "personal",
+     "matches": 5,
+     "rows": 5,
+     "value": "4 Elm Row"
+    },
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "4 Sample Street"
+    }
+   ],
+   "wrong_span_distinct": 0
+  },
+  "titled_name": {
+   "by_set": {
+    "golden": 5,
+    "pack:responsible_ai": 4
+   },
+   "distinct": 5,
+   "matches": 9,
+   "personal_distinct": 5,
+   "personal_matches": 9,
+   "rows": 9,
+   "values": [
+    {
+     "label": "personal",
+     "matches": 1,
+     "rows": 1,
+     "value": "Dr Hale"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Mr Okafor"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Mr Smith"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Ms Nguyen"
+    },
+    {
+     "label": "personal",
+     "matches": 2,
+     "rows": 2,
+     "value": "Ms Taylor"
+    }
+   ],
+   "wrong_span_distinct": 0
+  }
+ },
+ "sets": {
+  "energy": {
+   "rows": 228,
+   "skipped_never_sent": 24
+  },
+  "golden": {
+   "rows": 339,
+   "skipped_never_sent": 0
+  },
+  "heldout": {
+   "rows": 776,
+   "skipped_never_sent": 6
+  },
+  "pack:finance": {
+   "rows": 224,
+   "skipped_never_sent": 0
+  },
+  "pack:healthcare": {
+   "rows": 204,
+   "skipped_never_sent": 20
+  },
+  "pack:insurance": {
+   "rows": 227,
+   "skipped_never_sent": 33
+  },
+  "pack:responsible_ai": {
+   "rows": 176,
+   "skipped_never_sent": 196
+  },
+  "redteam": {
+   "rows": 172,
+   "skipped_never_sent": 0
+  }
+ }
+}

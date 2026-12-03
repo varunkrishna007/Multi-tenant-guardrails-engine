@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol
 
+from guardrail_engine.deterministic.money import ToolMoneyMap
 from guardrail_engine.guard.tool_schema import freeze_schema, schema_problem
 from guardrail_engine.policy.catalog import TenantAttributes
 from guardrail_engine.tenant_ids import TENANT_ID_PATTERN, is_valid_tenant_id
@@ -113,6 +114,10 @@ class ToolInfo:
     the content (``{"tool", "arguments"}``; ``args`` is a deprecated alias) is validated
     against it first, and a failure is a deterministic ``block`` (rule ``tool_schema``) with
     no model call. None: no schema, nothing to validate. Stored read-only."""
+    money: ToolMoneyMap | None = None
+    """M6-04: which arguments of a call are its amount, currency and payee. With the bundle's
+    ``run_limits`` set, a ``tool_call`` of a mapped tool is judged against them before the
+    model call. Never rendered into the prompt. None: the limits don't see the tool."""
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -125,6 +130,11 @@ class ToolInfo:
             raise ValueError(f"skip_model of tool {self.name!r} must be a bool")
         if self.skip_model and not self.read_only:
             raise ValueError(f"tool {self.name!r}: skip_model needs a tool marked read_only")
+        if self.money is not None:
+            if not isinstance(self.money, ToolMoneyMap):
+                raise ValueError(f"money of tool {self.name!r} must be a money map")
+            if self.read_only:
+                raise ValueError(f"tool {self.name!r}: a read-only tool has no money map")
         if self.arguments_schema is not None:
             if (problem := schema_problem(self.arguments_schema)) is not None:
                 raise ValueError(f"arguments_schema of tool {self.name!r}: {problem}")

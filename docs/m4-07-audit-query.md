@@ -84,7 +84,8 @@ tenant's cutoff **and** its own `retain_until`.
 
 Parameters: `from`, `to` (ISO 8601 with a zone; default the last 24 hours; at most 31 days
 apart; `to` exclusive), `rule` (a rule key that **fired**), `decision`
-(`allow|escalate|block|forbidden`), `guard_point`, `limit` (1 to 200, default 50), `cursor`.
+(`allow|escalate|block|forbidden`), `guard_point`, `agent` (an agent id), `agent_profile` ([a
+profile's name](m8-06-agent-profiles.md#9-what-is-kept)), `limit` (1 to 200, default 50), `cursor`.
 Anything else is a 400 naming the field.
 
 Newest first, keyset pagination on `(ts, id)`: `next_cursor` is returned when a page is full and

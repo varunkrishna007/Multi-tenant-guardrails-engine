@@ -20,6 +20,7 @@ from test_m5_02_approvals import (
     row,
 )
 
+from guardrail_engine.admin.lifecycle import ShareNeedsApprovalError
 from guardrail_engine.admin.publish import RollbackTierError
 from guardrail_engine.admin.service import DraftInvalidError
 from guardrail_engine.policy.errors import ErrorCode
@@ -126,10 +127,12 @@ async def test_a_standard_tenant_promotes_a_candidate_without_the_pack(a):
 # ---------------------------------------------------------------- set_percent
 
 
-async def set_percent(a, percent):
+async def set_percent(a, percent, approval=None):
+    doc = {"rollout_percent": percent}
+    if approval is not None:
+        doc["approval_id"] = approval.id
     d = await decide(a, "PATCH", "/candidate")
-    body = json.dumps({"rollout_percent": percent}).encode()
-    return await a.publisher.set_percent(d, ALICE, body)
+    return await a.publisher.set_percent(d, ALICE, json.dumps(doc).encode())
 
 
 async def test_raising_a_pre_raise_enforce_candidate_without_the_pack_is_refused(a):
@@ -160,7 +163,11 @@ async def test_raising_a_compliant_enforce_candidate_after_the_raise_is_allowed(
     await put(a, packs=[PACK], name="r2")
     await publish(a, "enforce", 10)
     needs_approval(a)
-    assert (await set_percent(a, 50)).rollout_percent == 50
+    # no longer a standard tenant, and it was published with no approval: the raise takes one
+    with pytest.raises(ShareNeedsApprovalError):
+        await set_percent(a, 50)
+    approval = await approve(a, await request(a, action="promote"))
+    assert (await set_percent(a, 50, approval)).rollout_percent == 50
 
 
 async def test_raising_a_shadow_candidates_share_is_not_held_to_the_tier(a):

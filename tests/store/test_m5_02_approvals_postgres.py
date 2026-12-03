@@ -503,3 +503,49 @@ async def test_the_grants_and_the_schema_can_be_applied_again(pg_pool, app_pool)
     await apply_app_role_grants(pg_pool, role)
     assert await app_pool.fetchval("SELECT count(*) FROM tenant_approvals") == 0
     assert timedelta(hours=72) == APPROVAL_TTL
+
+
+async def test_raising_the_share_of_an_unapproved_enforce_candidate_on_postgres(a):
+    """The raise spends the ``promote`` approval in its own transaction, or spends nothing."""
+    await first_active_then_regulated_draft(a)
+    a.tenants._profiles[ALPHA] = TenantProfile.build(
+        TenantAttributes(tenant_id=ALPHA), "insurance", slug="alpha"
+    )
+    await publish(a, "enforce", 10)  # v2: a candidate, no approval used
+    a.tenants._profiles[ALPHA] = TenantProfile.build(
+        TenantAttributes(tenant_id=ALPHA, tier="regulated"), "insurance", slug="alpha"
+    )
+    d = await decide(a, "PATCH", "/candidate")
+
+    async def raise_to(percent, approval=None):
+        doc = {"rollout_percent": percent}
+        if approval is not None:
+            doc["approval_id"] = approval.id
+        return await a.publisher.set_percent(d, ALICE, json.dumps(doc).encode())
+
+    with pytest.raises(ApprovalRequiredError):
+        await raise_to(50)
+    assert (await lifecycle(a).state(ALPHA)).candidate.rollout_percent == 10
+    approval = await approve(a, await request(a, action="promote"))
+
+    # a write that fails after the approval was spent gives it back
+    state = await lifecycle(a).state(ALPHA)
+    use = ApprovalUse(
+        approval.id, "promote", approval.draft_hash, 2, "https://i/#alice", a.now, for_version=2
+    )
+    bad = PublishEvent(
+        a.now, "x", ALPHA, "set_percent", 2, mode="enforce", rollout_percent=50,
+        draft_hash="not-a-hash",
+    )  # fmt: skip
+    with pytest.raises(asyncpg.CheckViolationError):
+        await lifecycle(a).set_percent(ALPHA, 50, expected=state, event=bad, approval=use)
+    assert (await approvals(a).get(ALPHA, approval.id)).status == "approved"
+    assert (await lifecycle(a).state(ALPHA)).candidate.rollout_percent == 10
+
+    assert (await raise_to(50, approval)).rollout_percent == 50
+    assert (await lifecycle(a).state(ALPHA)).candidate.rollout_percent == 50
+    assert (await approvals(a).get(ALPHA, approval.id)).status == "consumed"
+    assert f"two-person approval {approval.id}" in (await lifecycle(a).events(ALPHA))[-1].note
+    with pytest.raises(ApprovalUsedError):
+        await raise_to(80, approval)
+    assert (await lifecycle(a).state(ALPHA)).candidate.rollout_percent == 50

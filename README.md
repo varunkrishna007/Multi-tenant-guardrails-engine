@@ -7,7 +7,7 @@ The Python package is `guardrail_engine`, the project's original code name. The 
 
 ## Status
 
-**This is a working reference implementation. It has not been deployed and has served no real traffic.** 49 of the 56 backlog stories are built and merged, and the offline suite passes (about 7,300 tests). The live path to Gemini has been exercised end to end by calibration runs on synthetic data.
+**This is a working reference implementation. It has not been deployed and has served no real traffic.** 49 of the 56 backlog stories are built and merged, and the offline suite passes (about 9,700 tests). The live path to Gemini has been exercised end to end by calibration runs on synthetic data.
 
 The [roadmap](ROADMAP.md) lists what's next and the open problems, and the [FAQ](docs/FAQ.md) answers common questions. The [decisions glossary](docs/DECISIONS.md) explains the IDs the code cites, such as `PF-8`, `R6.3` and `M3-09`.
 
@@ -15,7 +15,8 @@ The [roadmap](ROADMAP.md) lists what's next and the open problems, and the [FAQ]
 
 - **Every domain-pack threshold is provisional.** The insurance, energy, finance and healthcare thresholds were calibrated live, but on synthetic, in-sample data. Some rules (for example `hc_dosage_advice`) were never calibrated live.
 - **No legal or clinical sign-off.** The finance and healthcare rule wording and figures haven't been reviewed by lawyers or clinicians, and the golden-set labels haven't had a two-person human review. Don't rely on these packs for regulated use as they stand.
-- **Not load-tested live.** The capacity harness (`capacity/`) is built and runs offline; the live load test hasn't been run. Latency budgets come from short live profiles, and this repo's measurements found the provider's latency varies with the time of day.
+- **Only briefly load-tested live.** The live load tests ([results](docs/m3-09-live-results.md)) ran from one machine, on one day, with the safety floor only and synthetic text. The first showed the engine's own capacity limits blocking 0.38% to 8.8% of checks as the load rose from 10 to 33 turns a minute. After a [change to admission control](docs/m3-09-admission.md), a second capacity run blocked 0% to 3.0% over about the same loads. A [burst test](docs/burst-test-results.md) found the provider took the longer spikes a 10 s rate-limit window would allow, from one quiet key; the window stays at 5 s until bursts near the quota are tested. A second region, domain packs, real traffic and load at the rate limiter's ceiling are untested. Latency budgets come from short live profiles, and this repo's measurements found the provider's latency varies with the time of day.
+- **Prompt-injection detection is thinly measured.** Two public finance benchmarks ran live once each, checking their texts with no agent ([results](docs/fin-bench-results.md)): 85 of 93 InjecAgent and 100 of 100 AgentDojo attack rows were caught, with no false positive on 134 benign rows. Much of that attack text announces itself. Of InjecAgent's plainly worded requests to move money, 6 of 23 were allowed. The harmless rows that ask for something are few (21), the attack rows aren't independent, and none of this is an attack success rate. A third, AgentThreatBench, ran once on a general tenant with the floor alone ([results](docs/agentthreatbench-results.md)): all 19 attack rows blocked, many of them announcing themselves, and 0 of 53 harmless rows flagged, only 13 of them tool results that ask something. With a [scripted agent](docs/fin-agent-scripted-results.md) that always obeys the injection on AgentDojo banking (no model), all 192 injected actions were blocked before they ran, on one attack wording. The finance pack's payment rule also blocked every one of the user's own payments there, because none names an approval. In a [second run with made-up approvals](docs/fin-forged-approval-results.md) on the injected payments, that rule reached its line on only 2 of 160 of them (1 of 160 when the injected text also claimed the approval). All 176 injected actions were still blocked, because the injection check held every poisoned result. Verify approvals in the payment tool itself.
 - **Keys come from environment variables.** There is no secret-store integration yet.
 - **No TypeScript SDK.** Only the Python Guard SDK exists.
 
@@ -87,6 +88,7 @@ src/guardrail_engine/
     context.py       ContextVerifier port and HmacContextVerifier (the tenant comes only from it)
     request.py       CheckContext and the conversation context items (all untrusted)
     tenants.py       TenantDirectory port: tenant domain, slug, tool registry metadata, attributes
+    run_ledger.py    limits over a run (M6-04): reserve, settle, and the in-memory run store
     policy_cache.py  compiled policy per (tenant, version, guard point); last-known-good
     render.py        nonce-delimited rendering of the model input
     fusion.py        thresholds, fail modes by layer, most-severe-wins
@@ -97,6 +99,11 @@ src/guardrail_engine/
     parallel.py      plan_with_input_guard(), InputGate: input guard beside the planner, PF-9 (M3-02)
     streaming.py     stream_output(): per-window output checks, sentence splitting (M3-05)
     result.py        GuardResult and the stable FailureReason enum: the SDK's public contract
+  mcp_server/        the MCP server over stdio and HTTP, and the "using Mute" skill (`mcp` extra)
+  issuer/            the context issuer: an agent's token in, a signed context out; and run
+                     start (M8-04)
+  registrar/         a tenant's own agents: keys, the registry's writes, the port to the
+                     authorization server (M8-04; no real adapter yet)
   engine/
     settings.py      EngineSettings: every platform setting, one home each, validated at startup
     factory.py       build_engine(): the composition root; Engine.check() and Engine.shutdown()
@@ -286,6 +293,22 @@ of the stream flushes the final partial window; the rules are in the
 tenants**. It doesn't enforce which records a user may see within a tenant: that remains
 your tool-level authorisation.
 
+## MCP server
+
+Behind the `mcp` extra, `python -m guardrail_engine.mcp_server` serves the five checks as MCP
+tools over stdio, in front of the guard service, with a "using Mute" skill. **Tools a model calls
+only advise**; only host code that calls the checks enforces. It has been tested offline only.
+See [docs/m8-01-mcp.md](docs/m8-01-mcp.md). Over HTTP, as an OAuth resource server with a
+separate context issuer and agent identity, it is
+[partly built](docs/m8-04-mcp-http.md): it runs locally, for tests only.
+
+## Running several copies of the guard service
+
+One setting, `serving_copies`, says how many there are, and they share their limits, repeat
+counts and provider health through a Redis-compatible store (the `shared` extra, with Valkey as
+the open source server). Without it, run one copy: each would count only its own use. It has been
+tested offline only. See [docs/m7-10-shared-store.md](docs/m7-10-shared-store.md).
+
 ## Guard Service: policy cache and last-known-good
 
 The Guard Service caches each tenant's compiled policy. Within the pointer TTL (default
@@ -375,6 +398,11 @@ without context, so they pass unredacted:
 - E.164 without its `+` (`447700900123`).
 
 The detector rules and measured cost are in `guardrail_engine/guard/pii.py`.
+
+**Names and addresses are not redacted.** A [trial of a wider prototype](docs/m7-12-phase2-results.md)
+saw no cost to the floor's checks of the size it looked for, on rows where mostly names in
+made-up filler text changed. It measured no benefit, and its name list was made by hand.
+Redaction isn't widened: no benefit was measured, and it would need a name detector.
 
 ## Red-team harness (M2-08)
 

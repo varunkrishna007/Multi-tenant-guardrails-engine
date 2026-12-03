@@ -39,9 +39,9 @@ spend start from zero when the process restarts, so the 80% and 100% alerts can 
 whatever was spent before; the alerts say so. A shared (Redis) store keeps them.
 
 The store is a port: :class:`InProcessTokenRateStore` is the single-process version (M1, M2).
-A Redis-compatible one implements the same seven operations, each atomic (a Lua script per
-call), so every gateway replica of a project shares one bucket and one set of counters. Time
-is passed in by the caller so a test controls it completely.
+A Redis-compatible one (:mod:`guardrail_engine.shared`) implements the same operations, each
+atomic (a Lua script per call), so every gateway replica of a project shares one bucket and one
+set of counters. Time is passed in by the caller so a test controls it completely.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol, runtime_checkable
@@ -163,6 +164,8 @@ class TokenRateConfig:
         found: list[str] = []
         if not (isinstance(self.project_id, str) and 1 <= len(self.project_id) <= 64):
             found.append("project_id must be 1 to 64 characters")
+        elif self.project_id.startswith("tq:"):
+            found.append('project_id must not start with "tq:" (a share\'s key does)')
         limits = TIER_LIMITS.get(self.tier)
         if limits is None:
             found.append(f"tier must be one of {sorted(TIER_LIMITS)}")
@@ -245,6 +248,96 @@ class TokenRateConfig:
 # ----------------------------------------------------------------------------- the store
 
 
+@dataclass(frozen=True)
+class CounterLimit:
+    """A count of requests or a spend that must be under ``limit`` for a :class:`RateTake`."""
+
+    kind: Literal["requests", "spend"]
+    key: str
+    period: str
+    limit: float
+
+
+@dataclass(frozen=True)
+class BucketAmount:
+    """Tokens of one bucket: to take (:class:`RateTake`), or to move its level by ``-amount``
+    (:class:`RatePost`, as :meth:`TokenRateStore.adjust`)."""
+
+    key: str
+    amount: float
+    rate_per_s: float
+    capacity: float
+
+
+@dataclass(frozen=True)
+class SpendAmount:
+    key: str
+    period: str
+    usd: float
+
+
+@dataclass(frozen=True)
+class RateTake:
+    """What one admission step asks of the store, all or nothing: every limit not yet reached
+    and every bucket holding its amount, or nothing is taken. The buckets must be different
+    ones."""
+
+    limits: tuple[CounterLimit, ...] = ()
+    draws: tuple[BucketAmount, ...] = ()
+    spends: tuple[SpendAmount, ...] = ()
+    """Added only if the rest is taken."""
+
+    def __bool__(self) -> bool:
+        return bool(self.limits or self.draws or self.spends)
+
+
+@dataclass(frozen=True)
+class RateTaken:
+    over: int | None = None
+    """The first limit that is reached (limits are looked at first)."""
+    short: int | None = None
+    """The first bucket that lacks its amount."""
+    wait_s: float = 0.0
+    """For ``short``: the seconds until it holds it (> 0)."""
+    values: tuple[float, ...] = ()
+    """The limits' counts and spends as read, up to the one that was reached."""
+    totals: tuple[float, ...] = ()
+    """The spends' totals after adding, in order; empty if nothing was taken."""
+
+    @property
+    def ok(self) -> bool:
+        return self.over is None and self.short is None
+
+
+@dataclass(frozen=True)
+class RatePost:
+    """What one step after admission writes: requests to count, buckets to move and spend to
+    add. Nothing in it can be refused."""
+
+    counts: tuple[tuple[str, str], ...] = ()
+    """``(key, period)`` of each request to count."""
+    adjusts: tuple[BucketAmount, ...] = ()
+    spends: tuple[SpendAmount, ...] = ()
+
+    def __add__(self, other: RatePost) -> RatePost:
+        return RatePost(
+            self.counts + other.counts,
+            self.adjusts + other.adjusts,
+            self.spends + other.spends,
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.counts or self.adjusts or self.spends)
+
+
+@dataclass(frozen=True)
+class RatePosted:
+    counts: tuple[int, ...] = ()
+    """Each counted key's new count, in order."""
+    totals: tuple[float, ...] = ()
+    """Each spend's new total, in order."""
+
+
 @runtime_checkable
 class TokenRateStore(Protocol):
     """Where a project's bucket and counters live (M3-10). Every method is one atomic
@@ -253,7 +346,19 @@ class TokenRateStore(Protocol):
     does each as a script, taking ``now`` from the caller (or the server) the same way.
 
     ``rate_per_s`` and ``capacity`` come from the caller's config on every call, so the
-    store keeps only the state: a bucket's level and refill time, a counter per period."""
+    store keeps only the state: a bucket's level and refill time, a counter per period.
+
+    The limiters ask through :meth:`take` and :meth:`post`, each one atomic operation however
+    many keys it names, so that a store reached over a network is asked once a step."""
+
+    def take(self, take: RateTake, *, now: float) -> RateTaken:
+        """Look at the limits in order, then the buckets; take every bucket's amount and add
+        every spend only if nothing refuses."""
+        ...
+
+    def post(self, post: RatePost, *, now: float) -> RatePosted:
+        """Make every write in ``post``."""
+        ...
 
     def acquire(
         self, project_id: str, tokens: float, *, now: float, rate_per_s: float, capacity: float
@@ -300,15 +405,72 @@ class TokenRateStore(Protocol):
         ...
 
 
+@runtime_checkable
+class AwaitableRateStore(TokenRateStore, Protocol):
+    """A store reached over a network, which also does the operations on a check's path without
+    holding the event loop. The gateway awaits these; a store without them answers at once, and
+    the gateway calls it directly, with nothing able to run in between."""
+
+    async def take_async(self, take: RateTake, *, now: float) -> RateTaken: ...
+
+    async def post_async(self, post: RatePost, *, now: float) -> RatePosted: ...
+
+    async def level_async(
+        self, project_id: str, *, now: float, rate_per_s: float, capacity: float
+    ) -> float: ...
+
+
 class InProcessTokenRateStore:
     """The single-process :class:`TokenRateStore`. Thread-safe. Keeps only the latest period
     of each counter."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # take() and post() are made of the other operations
         self._buckets: dict[str, tuple[float, float]] = {}  # project -> (level, as of)
         self._requests: dict[str, tuple[str, int]] = {}
         self._spend: dict[str, tuple[str, float]] = {}
+
+    def take(self, take: RateTake, *, now: float) -> RateTaken:
+        with self._lock:
+            values: list[float] = []
+            for index, each in enumerate(take.limits):
+                read = self.requests if each.kind == "requests" else self.spend
+                values.append(read(each.key, each.period))
+                if values[-1] >= each.limit:
+                    return RateTaken(over=index, values=tuple(values))
+            for index, draw in enumerate(take.draws):
+                kwargs = {"now": now, "rate_per_s": draw.rate_per_s, "capacity": draw.capacity}
+                level = self.level(draw.key, **kwargs)
+                if level + _EPSILON < draw.amount:
+                    return RateTaken(
+                        short=index,
+                        wait_s=(draw.amount - level) / draw.rate_per_s,
+                        values=tuple(values),
+                    )
+            for draw in take.draws:
+                self.acquire(
+                    draw.key,
+                    draw.amount,
+                    now=now,
+                    rate_per_s=draw.rate_per_s,
+                    capacity=draw.capacity,
+                )
+            totals = tuple(self.add_spend(s.key, s.period, s.usd) for s in take.spends)
+            return RateTaken(values=tuple(values), totals=totals)
+
+    def post(self, post: RatePost, *, now: float) -> RatePosted:
+        with self._lock:
+            counts = tuple(self.count_request(key, period) for key, period in post.counts)
+            for move in post.adjusts:
+                self.adjust(
+                    move.key,
+                    move.amount,
+                    now=now,
+                    rate_per_s=move.rate_per_s,
+                    capacity=move.capacity,
+                )
+            totals = tuple(self.add_spend(s.key, s.period, s.usd) for s in post.spends)
+            return RatePosted(counts, totals)
 
     def _refilled(
         self, project_id: str, now: float, rate_per_s: float, capacity: float
@@ -432,6 +594,14 @@ class Reservation:
 
 
 @dataclass(frozen=True)
+class LimitOver:
+    """One of the limits a caller added to a step was reached: its index among them. Nothing
+    was taken."""
+
+    index: int
+
+
+@dataclass(frozen=True)
 class CapRefusal:
     """The daily request count or the monthly spend is at its limit."""
 
@@ -443,8 +613,10 @@ class CapRefusal:
 
 
 class TokenRateLimiter:
-    """One project's limiter over a shared :class:`TokenRateStore`. Synchronous, with no
-    awaits, so a reservation and the slot it belongs to are taken together."""
+    """One project's limiter over a shared :class:`TokenRateStore`. Its methods are
+    synchronous. Each is also split into what to ask the store and what the answer means, for
+    the gateway: with an in-process store it reserves and takes the slot with nothing between,
+    and it awaits an :class:`AwaitableRateStore`."""
 
     def __init__(
         self,
@@ -496,70 +668,146 @@ class TokenRateLimiter:
         """Seconds until the bucket holds ``tokens`` after the ``ahead_tokens`` of the calls
         in front have been served (0 if it already does)."""
         level = self.store.level(self.project_id, **self._bucket(now))
+        return self.wait_from_level(level, tokens, ahead_tokens=ahead_tokens)
+
+    def level_kwargs(self, now: float) -> dict[str, float]:
+        """What the store's ``level`` is asked with."""
+        return self._bucket(now)
+
+    def wait_from_level(self, level: float, tokens: int, *, ahead_tokens: int) -> float:
+        """:meth:`predicted_wait_s`, from the bucket's ``level``."""
         return max(0.0, (tokens + ahead_tokens - level - _EPSILON) / self.config.rate_per_s)
 
-    def cap_refusal(self) -> CapRefusal | None:
-        """The daily count or the monthly spend at its limit, if either is."""
+    def cap_limits(self) -> tuple[CounterLimit, CounterLimit]:
+        """The project's two caps, as a step asks for them: the day's requests, the month's
+        spend."""
         wall = self.wall()
-        used = self.store.requests(self.project_id, pacific_day_key(wall))
-        if used >= self.config.requests_per_day:
+        return (
+            CounterLimit(
+                "requests", self.project_id, pacific_day_key(wall), self.config.requests_per_day
+            ),
+            CounterLimit(
+                "spend",
+                self.project_id,
+                pacific_month_key(wall),
+                self.config.monthly_spend_cap_usd,
+            ),
+        )
+
+    def cap_refused(self, index: int) -> CapRefusal:
+        """The refusal for the cap at ``index`` of :meth:`cap_limits`."""
+        wall = self.wall()
+        if index == 0:
             return CapRefusal(
                 CAUSE_DAILY_REQUESTS,
                 seconds_until_pacific_midnight(wall),
                 f"quota_exhausted: the project's {self.config.requests_per_day} requests a day "
                 "are used up until midnight Pacific; model not called",
             )
-        spent = self.store.spend(self.project_id, pacific_month_key(wall))
-        if spent >= self.config.monthly_spend_cap_usd:
-            return CapRefusal(
-                CAUSE_MONTHLY_SPEND,
-                seconds_until_pacific_month_start(wall),
-                f"quota_exhausted: the project's monthly spend cap of "
-                f"${self.config.monthly_spend_cap_usd:g} is reached until the 1st (Pacific); "
-                "model not called",
-            )
-        return None
+        return CapRefusal(
+            CAUSE_MONTHLY_SPEND,
+            seconds_until_pacific_month_start(wall),
+            f"quota_exhausted: the project's monthly spend cap of "
+            f"${self.config.monthly_spend_cap_usd:g} is reached until the 1st (Pacific); "
+            "model not called",
+        )
 
-    def reserve(self, tokens: int, *, now: float) -> Reservation | CapRefusal | float:
-        """Admit one provider call: a :class:`CapRefusal` if a cap is at its limit, the
+    def cap_take(self) -> RateTake:
+        return RateTake(limits=self.cap_limits())
+
+    def cap_of(self, taken: RateTaken) -> CapRefusal | None:
+        """The refusal in the answer to :meth:`cap_take`, if a cap is reached."""
+        return None if taken.over is None else self.cap_refused(taken.over)
+
+    def cap_refusal(self) -> CapRefusal | None:
+        """The daily count or the monthly spend at its limit, if either is."""
+        return self.cap_of(self.store.take(self.cap_take(), now=0.0))  # no bucket
+
+    def reserve(
+        self, tokens: int, *, now: float, limits: tuple[CounterLimit, ...] = ()
+    ) -> Reservation | CapRefusal | LimitOver | float:
+        """Admit one provider call, in one step: a :class:`LimitOver` if one of the caller's
+        ``limits`` is reached (looked at first), a :class:`CapRefusal` if a cap is, the
         seconds to wait (> 0) if the bucket lacks ``tokens``, otherwise a
-        :class:`Reservation` (tokens taken, its cost added to the month). The request is counted
-        later, by :meth:`count_sent`, when the call is sent."""
-        if (refusal := self.cap_refusal()) is not None:
-            return refusal
-        wait = self.store.acquire(self.project_id, tokens, **self._bucket(now))
-        if wait > 0:
-            return wait
+        :class:`Reservation` (tokens taken, its cost added to the month). The request is
+        counted later, by :meth:`count_sent`, when the call is sent."""
+        take, read = self.plan_reserve(tokens, limits=limits)
+        return read(self.store.take(take, now=now))
+
+    def plan_reserve(
+        self, tokens: int, *, limits: tuple[CounterLimit, ...] = ()
+    ) -> tuple[RateTake, Callable[[RateTaken], Reservation | CapRefusal | LimitOver | float]]:
+        """:meth:`reserve` as the step to ask the store for, and how to read its answer."""
         month = pacific_month_key(self.wall())
         usd = tokens * self.config.price_per_million_input_tokens_usd / 1_000_000
-        total = self.store.add_spend(self.project_id, month, usd)
-        crossings = _crossed("monthly_spend", total - usd, total, self.config.monthly_spend_cap_usd)
-        return Reservation(tokens, month, tuple(crossings))
+        take = RateTake(
+            limits=limits + self.cap_limits(),
+            draws=(self._amount(tokens),),
+            spends=(SpendAmount(self.project_id, month, usd),),
+        )
 
-    def count_sent(self) -> tuple[Crossing, ...]:
-        """Count one provider call **actually sent** against the day's requests: the
-        gateway calls this once the call exists, never for a reservation it gave back."""
-        count = self.store.count_request(self.project_id, pacific_day_key(self.wall()))
+        def read(taken: RateTaken) -> Reservation | CapRefusal | LimitOver | float:
+            if taken.over is not None:
+                if taken.over < len(limits):
+                    return LimitOver(taken.over)
+                return self.cap_refused(taken.over - len(limits))
+            if taken.short is not None:
+                return taken.wait_s
+            total = taken.totals[0]
+            crossings = _crossed(
+                "monthly_spend", total - usd, total, self.config.monthly_spend_cap_usd
+            )
+            return Reservation(tokens, month, tuple(crossings))
+
+        return take, read
+
+    def _amount(self, tokens: float) -> BucketAmount:
+        return BucketAmount(self.project_id, tokens, self.config.rate_per_s, self.config.capacity)
+
+    def sent_post(self) -> RatePost:
+        """The write that counts one provider call sent against the day's requests."""
+        return RatePost(counts=((self.project_id, pacific_day_key(self.wall())),))
+
+    def sent_crossings(self, count: int) -> tuple[Crossing, ...]:
         limit = self.config.requests_per_day
         return tuple(_crossed("daily_requests", count - 1, count, limit))
 
-    def reconcile(
-        self, reservation: Reservation, actual_tokens: int | None, *, now: float
-    ) -> tuple[Crossing, ...]:
-        """Correct a call's reservation with the provider's usage: the difference goes back
-        to (or is taken from) the bucket, and the month's spend becomes actual x price.
-        ``None`` (usage unknown) keeps the reservation."""
+    def count_sent(self) -> tuple[Crossing, ...]:
+        """Count one provider call **actually sent** against the day's requests: the
+        gateway does this once the call exists, never for a reservation it gave back."""
+        posted = self.store.post(self.sent_post(), now=0.0)
+        return self.sent_crossings(posted.counts[0])
+
+    def reconcile_post(self, reservation: Reservation, actual_tokens: int | None) -> RatePost:
+        """The writes that correct a call's reservation with the provider's usage: the
+        difference goes back to (or is taken from) the bucket, and the month's spend becomes
+        actual x price. ``None`` (usage unknown) keeps the reservation."""
         if actual_tokens is None or actual_tokens == reservation.tokens:
-            return ()
+            return RatePost()
         delta = actual_tokens - reservation.tokens
-        self.store.adjust(self.project_id, delta, **self._bucket(now))
         usd = delta * self.config.price_per_million_input_tokens_usd / 1_000_000
-        total = self.store.add_spend(self.project_id, reservation.month, usd)
+        return RatePost(
+            adjusts=(self._amount(delta),),
+            spends=(SpendAmount(self.project_id, reservation.month, usd),),
+        )
+
+    def reconcile_crossings(self, post: RatePost, total: float) -> tuple[Crossing, ...]:
+        """The thresholds ``post`` (from :meth:`reconcile_post`) passed, given the month's
+        ``total`` after it."""
+        usd = post.spends[0].usd
         if usd <= 0:
             return ()
         return tuple(
             _crossed("monthly_spend", total - usd, total, self.config.monthly_spend_cap_usd)
         )
+
+    def reconcile(
+        self, reservation: Reservation, actual_tokens: int | None, *, now: float
+    ) -> tuple[Crossing, ...]:
+        post = self.reconcile_post(reservation, actual_tokens)
+        if not post:
+            return ()
+        return self.reconcile_crossings(post, self.store.post(post, now=now).totals[0])
 
 
 def _crossed(

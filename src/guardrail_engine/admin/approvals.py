@@ -8,7 +8,14 @@ of the same tenant approves. It is tied to a hash and used once:
 * a ``publish`` approval to the **draft hash** (the draft's ETag without its quotes). Any edit to
   the draft changes the hash, so the approval no longer matches and is cancelled;
 * a ``promote`` approval to the **candidate** (its version and the draft hash the candidate was
-  published from), for promoting a shadow candidate to enforce (R2).
+  published from), for promoting a shadow candidate to enforce (R2);
+* a ``rollback`` approval to the **version rolled back to** (its number and bundle hash), for a
+  rollback that gives an agent a loosening the active version doesn't (M8-06).
+
+**Agents with a loosening** (M8-06). Where the deployment has a registrar, an approval also
+holds, for each agent the version gives a loosening, its caller setting and its keys. A change to
+either makes the approval stale, so the lifecycle store reads them again in the step that
+consumes it.
 
 It expires **72 hours** after it was approved (a request nobody approves lapses 72 hours after it
 was made), by the service's injected clock. It is single use: consuming it is a narrow update
@@ -26,9 +33,10 @@ import base64
 import binascii
 import re
 import secrets
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from guardrail_engine.admin.service import DraftServiceError
 from guardrail_engine.guard.tenants import TenantProfile
@@ -36,7 +44,7 @@ from guardrail_engine.store.port import ScopeMismatchError
 from guardrail_engine.tenant_scope import TenantScope
 
 APPROVAL_TTL = timedelta(hours=72)
-ACTIONS = ("publish", "promote")
+ACTIONS = ("publish", "promote", "rollback")
 STATUSES = ("pending", "approved", "consumed", "cancelled", "expired")
 EVENT_ACTIONS = ("requested", "approved", "cancelled", "expired", "consumed", "notified")
 MAX_DETAIL_CHARS = 500
@@ -63,16 +71,53 @@ def approval_required(profile: TenantProfile) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class LoosenedAgent:
+    """An agent that the approved version gives a loosening, as the registry had it: what the
+    approver reads. Whoever holds one of these keys gets the loosening."""
+
+    agent_id: str
+    caller: str
+    keys: tuple[str, ...]
+    """The thumbprint of every key that may work for it, sorted."""
+    version: int
+    """The agent's version in the registry: any change anyone asks for raises it."""
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "agent_id": self.agent_id,
+            "caller": self.caller,
+            "keys": list(self.keys),
+            "version": self.version,
+        }
+
+    @classmethod
+    def from_json(cls, value: dict[str, Any]) -> LoosenedAgent:
+        return cls(value["agent_id"], value["caller"], tuple(value["keys"]), value["version"])
+
+
+def loosened_snapshot(records: Iterable[Any], ids: Collection[str]) -> tuple[LoosenedAgent, ...]:
+    """The registry's agents among ``ids``, in id order. ``records``: each with ``agent_id``,
+    ``caller``, ``version`` and ``thumbprints()``. An id the registry doesn't have is left out:
+    nobody holds a key of it, and a publish refuses it."""
+    return tuple(
+        LoosenedAgent(r.agent_id, r.caller, tuple(sorted(r.thumbprints())), r.version)
+        for r in sorted(records, key=lambda r: r.agent_id)
+        if r.agent_id in ids
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class Approval:
     id: str
     tenant_id: str
     action: str
-    """``publish`` or ``promote``."""
+    """``publish``, ``promote`` or ``rollback``."""
     draft_hash: str
     """``sha256:<hex>``: the draft's hash for ``publish``; for ``promote`` the hash of the draft
-    the candidate was published from."""
+    the candidate was published from; for ``rollback`` the target version's bundle hash."""
     version: int | None
-    """The candidate's version, for ``promote``; None for ``publish``."""
+    """The candidate's version for ``promote``, the target's for ``rollback``; None for
+    ``publish``."""
     requested_by: str
     requested_at: datetime
     expires_at: datetime
@@ -84,6 +129,9 @@ class Approval:
     closed_at: datetime | None = None
     """When it was cancelled or found expired."""
     close_reason: str | None = None
+    loosened: tuple[LoosenedAgent, ...] = ()
+    """The agents the version gives a loosening, as they were when this was asked (M8-06).
+    Empty where there is none, or no registrar. It never changes."""
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
@@ -133,6 +181,10 @@ class ApprovalUse:
     for_version: int | None = None
     """The version the publish creates or the promotion activates. The ``consumed`` event records
     it, so a later promotion can tell which candidate was published under an approval."""
+    loosened_ids: tuple[str, ...] | None = None
+    """The agents the version gives a loosening (M8-06), or None where there is no registrar.
+    The registry's view of them, read in the step that consumes the approval, must be the
+    approval's."""
 
 
 # --------------------------------------------------------------------------- errors
@@ -165,7 +217,7 @@ class ApprovalCancelledError(DraftServiceError):
 
 class ApprovalStaleError(DraftServiceError):
     """The approval is for another draft, candidate or action than the one being published or
-    promoted (HTTP 409 ``approval_stale``)."""
+    promoted, or an agent it names has changed (HTTP 409 ``approval_stale``)."""
 
 
 class ApprovalUsedError(DraftServiceError):
@@ -277,8 +329,9 @@ def encode_approval_cursor(position: ApprovalPosition) -> str:
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
-def decode_approval_cursor(cursor: str) -> ApprovalPosition:
-    """Strictly: anything this API didn't issue raises :class:`InvalidApprovalCursorError`."""
+def decode_approval_cursor(cursor: str, ids: re.Pattern[str] = _CURSOR_ID) -> ApprovalPosition:
+    """Strictly: anything this API didn't issue raises :class:`InvalidApprovalCursorError`.
+    ``ids`` is the shape of the listed requests' ids."""
     try:
         if not 1 <= len(cursor) <= 200:
             raise ValueError
@@ -286,7 +339,7 @@ def decode_approval_cursor(cursor: str) -> ApprovalPosition:
         head, _, rest = raw.partition(":")
         stamp, _, approval_id = rest.partition("|")
         at = datetime.fromisoformat(stamp)
-        if head != "v1" or at.tzinfo is None or not _CURSOR_ID.fullmatch(approval_id):
+        if head != "v1" or at.tzinfo is None or not ids.fullmatch(approval_id):
             raise ValueError
         return ApprovalPosition(at, approval_id)
     except (ValueError, binascii.Error):
@@ -586,6 +639,7 @@ __all__ = [
     "InMemoryApprovalStore",
     "InvalidApprovalCursorError",
     "InvalidApprovalQueryError",
+    "LoosenedAgent",
     "OperatorApprovalError",
     "ScopedApprovalStores",
     "SelfApprovalError",
@@ -597,6 +651,7 @@ __all__ = [
     "check_usable",
     "decode_approval_cursor",
     "encode_approval_cursor",
+    "loosened_snapshot",
     "new_approval_id",
     "parse_list_limit",
 ]  # fmt: skip

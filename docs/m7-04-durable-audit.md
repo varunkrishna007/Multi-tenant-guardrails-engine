@@ -53,6 +53,13 @@ keeps its record.
   other on their thread. A check cancelled while it waits hands its spill to the append thread and
   returns; `aclose` waits for it.
 
+### Rolling back
+
+**A copy rolled back to older code can lose the records in its spill file.** Older code can't read
+a record of a newer [schema](m8-04-mcp-http.md#deploying): it skips the line, logs one error, and
+deletes the file once nothing **it can read** is waiting. **Roll back only a copy that has no
+spill file**: the file is deleted as soon as every record in it is in the store.
+
 ## Replay
 
 The writer reads the file **once**, keeps the pending records in memory (records it spills itself

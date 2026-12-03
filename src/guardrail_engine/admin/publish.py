@@ -16,9 +16,14 @@ the approval rule apply to a publish or a promotion that would enforce. A tenant
 standard tier, or that opted in to two-person publish, needs a second admin's approval
 (:mod:`guardrail_engine.admin.approval_service`, M5-02): the body's ``approval_id`` names it, and
 the lifecycle store consumes it in the publish's own transaction. Without an approval service
-(or without ``approval_id``) the publish is refused with :class:`ApprovalRequiredError`. Rollback
-and raising an enforce candidate's share need no approver, but on such a tenant they tell the
-other admins.
+(or without ``approval_id``) the publish is refused with :class:`ApprovalRequiredError`. The
+first agent profiles to enforce also need every recent check to have named an agent (M8-06,
+:mod:`guardrail_engine.admin.agent_profiles`). A publish or rollback's event flags the agents
+whose loosening it changes. Rollback
+and raising an approved enforce candidate's share need no approver, but on such a tenant they
+tell the other admins. **Two things do need one** (M8-06): a rollback that gives an agent a
+loosening the active version doesn't, and a larger share for an enforce candidate that was
+published without an approval (the same approval as promoting it, spent by the raise).
 """
 
 from __future__ import annotations
@@ -26,11 +31,13 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
+from guardrail_engine.admin.agent_profiles import AgentProfileChecks
 from guardrail_engine.admin.approval_service import ApprovalService
 from guardrail_engine.admin.approvals import (
     APPROVAL_ID_PATTERN,
@@ -53,7 +60,9 @@ from guardrail_engine.admin.lifecycle import (
     NotPreviouslyActiveError,
     PublishBus,
     PublishEvent,
+    RollbackNeedsApprovalError,
     ScopedLifecycleStores,
+    ShareNeedsApprovalError,
     StateConflictError,
     rule_snapshots,
 )
@@ -79,6 +88,7 @@ from guardrail_engine.policy.diff import bundle_diff
 from guardrail_engine.policy.document import parse_bundle, read_bundle
 from guardrail_engine.policy.errors import PolicyError
 from guardrail_engine.policy.json_document import parse_json_text
+from guardrail_engine.policy.loosening import LooseningChange, gained_loosenings, loosening_changes
 from guardrail_engine.policy.repin import RepinError, floor_version_of, repin_document
 from guardrail_engine.policy.tier_check import tier_requirement_errors
 from guardrail_engine.store.port import VersionNotFoundError
@@ -106,6 +116,8 @@ class PublishResult:
     rollout_percent: int
     state: str
     """``active`` (a first publish) or ``candidate``."""
+    warnings: tuple[str, ...] = ()
+    """What a publish says without refusing (M8-06)."""
 
 
 class RollbackRepinError(DraftServiceError):
@@ -149,6 +161,8 @@ class VersionView:
     current_rollout_percent: int | None = None
     """``enforce`` at 100 for the active version, the candidate's own mode and share (as moved
     since) for the candidate, ``None`` for an inactive one."""
+    loosening: tuple[LooseningChange, ...] = ()
+    """The publish event's flags (M8-06), beside its ``diff``."""
 
 
 def _bad(code: str, path: str, message: str) -> DraftInvalidError:
@@ -210,16 +224,54 @@ def parse_promote_request(body: bytes) -> str | None:
     return approval_id
 
 
-def parse_percent_request(body: bytes) -> int:
+def parse_rollback_request(body: bytes) -> str | None:
+    """``{"approval_id"?}`` or no body: the approval a rollback uses, where it needs one."""
+    if not body.strip():
+        return None
     doc, problems = parse_json_text(body)
     if problems:
         raise DraftInvalidError(_convert(problems))
-    if not isinstance(doc, dict) or set(doc) != {"rollout_percent"}:
-        raise _bad("publish.request", "$", 'send {"rollout_percent": 1 to 100}')
+    if not isinstance(doc, dict):
+        raise _bad("rollback.not_object", "$", "the request is an object")
+    errors = [
+        DraftError("rollback.unknown_field", f"$.{extra}", "not a field")
+        for extra in sorted(set(doc) - {"approval_id"})
+    ]
+    approval_id = parse_approval_id(doc, errors)
+    if errors:
+        raise DraftInvalidError(errors)
+    return approval_id
+
+
+def parse_percent_request(body: bytes) -> tuple[int, str | None]:
+    """``{"rollout_percent", "approval_id"?}``: the new share, and the approval a raise that
+    needs one uses (M8-06)."""
+    doc, problems = parse_json_text(body)
+    if problems:
+        raise DraftInvalidError(_convert(problems))
+    if (
+        not isinstance(doc, dict)
+        or "rollout_percent" not in doc
+        or set(doc) - {"rollout_percent", "approval_id"}
+    ):
+        raise _bad(
+            "publish.request", "$", 'send {"rollout_percent": 1 to 100, "approval_id"?: "apr_..."}'
+        )
     percent = doc["rollout_percent"]
     if not isinstance(percent, int) or isinstance(percent, bool) or not 1 <= percent <= 100:
         raise _bad("publish.rollout_percent", "$.rollout_percent", "1 to 100")
-    return percent
+    errors: list[DraftError] = []
+    approval_id = parse_approval_id(doc, errors)
+    if errors:
+        raise DraftInvalidError(errors)
+    return percent, approval_id
+
+
+def _rule_path(failure: Any) -> str:
+    """Where the rule an evidence gate refused is written."""
+    if failure.profile is None:
+        return f"$.rules[{failure.rule_id}]"
+    return f"$.agent_profiles.profiles.{failure.profile}.rules[{failure.rule_id}]"
 
 
 def _with_record(note: str, record: str) -> str:
@@ -245,7 +297,11 @@ class PublishService:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         require_issuer: bool = False,
         approvals: ApprovalService | None = None,
+        agent_profiles: AgentProfileChecks | None = None,
     ) -> None:
+        """``agent_profiles``: default, checks that can't count a check, so no first version
+        with agent profiles can enforce."""
+        self._agent_profiles = agent_profiles or AgentProfileChecks(lifecycle)
         self._approvals = approvals
         self._drafts = drafts
         self._lifecycle = lifecycle
@@ -345,6 +401,7 @@ class PublishService:
         draft_hash: str | None,
         version: int | None,
         for_version: int | None = None,
+        document: dict[str, Any] | None = None,
     ) -> ApprovalUse | None:
         """The R2 approval rule for something that would enforce: None when this tenant needs no
         second person, the approval to consume when it does and a valid one was named, else
@@ -358,6 +415,9 @@ class PublishService:
             scope, decision, principal,
             approval_id=approval_id, action=action, draft_hash=draft_hash, version=version,
             for_version=for_version,
+            loosened_ids=None
+            if document is None
+            else self._agent_profiles.loosened_ids(document),
         )  # fmt: skip
 
     @staticmethod
@@ -387,7 +447,7 @@ class PublishService:
         )  # fmt: skip
         if failures:
             raise DraftInvalidError(
-                [DraftError(f.code, f"$.rules[{f.rule_id}]", f.message) for f in failures]
+                [DraftError(f.code, _rule_path(f), f.message) for f in failures]
             )
         return record
 
@@ -424,13 +484,17 @@ class PublishService:
         errors = compiler.validate(parsed, profile.attributes)
         if errors:
             raise DraftInvalidError(_convert(errors))
+        if refused := await self._agent_profiles.registration_errors(scope, parsed):
+            raise DraftInvalidError(refused)
         record = ""
         use = None
         if mode == "enforce":
+            if refused := await self._agent_profiles.enforce_errors(scope, document, state.active):
+                raise DraftInvalidError(refused)
             use = await self._approval_use(
                 scope, decision, principal, profile, approval_id,
                 action="publish", draft_hash=draft.etag.strip('"'), version=None,
-                for_version=version,
+                for_version=version, document=parsed.document,
             )  # fmt: skip
             record = await self._enforce_checks(scope, document, history, state.active)
         bundle_hash = compiler.compile(parsed, profile.attributes).bundle_hash
@@ -441,17 +505,19 @@ class PublishService:
             mode=mode, rollout_percent=percent, bundle_hash=bundle_hash,
             draft_hash=draft.etag.strip('"'),
             diff=bundle_diff(before or {}, parsed.document),
+            loosening=loosening_changes(before, parsed.document),
             note=_with_record(note, "; ".join(x for x in (self._approval_note(use), record) if x)),
             rules=rule_snapshots(parsed.document), becomes_active=first,
         )  # fmt: skip
         candidate = None if first else Candidate(version, mode, percent, event.at, principal.actor)
+        warnings = tuple(await self._agent_profiles.warnings(scope, parsed))
         await store.publish(
             scope.tenant_id, parsed, bundle_hash, candidate=candidate, expected=state, event=event,
             **({} if use is None else {"approval": use}),
         )  # fmt: skip
         await self._announce(scope, version, "publish", mode=mode, active=first)
         return PublishResult(
-            version, bundle_hash, mode, percent, "active" if first else "candidate"
+            version, bundle_hash, mode, percent, "active" if first else "candidate", warnings
         )
 
     # ------------------------------------------------------------------ candidate
@@ -468,9 +534,11 @@ class PublishService:
     ) -> Candidate:
         scope = _scope_of(decision, SET_PERCENT)
         self._check_actor(principal)
-        percent = parse_percent_request(body)
+        percent, approval_id = parse_percent_request(body)
         store, state, candidate = await self._with_candidate(scope)
-        if candidate.mode == "enforce" and percent > candidate.rollout_percent:
+        use = None
+        raises = candidate.mode == "enforce" and percent > candidate.rollout_percent
+        if raises:
             # Raising an enforce candidate's share hands it more live traffic, so it is
             # held to the tenant's tier of today, with the codes a publish would get. Lowering the
             # share and abandoning stay allowed, so a tenant can always back out.
@@ -481,13 +549,22 @@ class PublishService:
             unmet = self._tier_errors(profile, document)
             if unmet:
                 raise DraftInvalidError(_convert(unmet))
+            # M8-06: a larger share would also block more of the callers that name no agent
+            if refused := await self._agent_profiles.enforce_errors(scope, document, state.active):
+                raise DraftInvalidError(refused)
+            use = await self._share_approval(
+                scope, decision, principal, profile, document, state, candidate, approval_id
+            )
         event = self._event(
             scope, decision, principal, "set_percent", candidate.version,
-            mode=candidate.mode, rollout_percent=percent,
+            mode=candidate.mode, rollout_percent=percent, note=self._approval_note(use),
         )  # fmt: skip
-        await store.set_percent(scope.tenant_id, percent, expected=state, event=event)
+        await store.set_percent(
+            scope.tenant_id, percent, expected=state, event=event,
+            **({} if use is None else {"approval": use}),
+        )  # fmt: skip
         await self._announce(scope, candidate.version, "set_percent")
-        if candidate.mode == "enforce" and percent > candidate.rollout_percent:
+        if raises and use is None:
             # R2: raising an approved version's share needs no approver, but the admins are told.
             await self._notify(
                 scope, decision, principal, "set_percent", candidate.version,
@@ -495,6 +572,44 @@ class PublishService:
                 f"{candidate.rollout_percent}% to {percent}%",
             )  # fmt: skip
         return Candidate(candidate.version, candidate.mode, percent, candidate.at, candidate.actor)
+
+    async def _share_approval(
+        self,
+        scope: TenantScope,
+        decision: AuthzDecision,
+        principal: Principal,
+        profile: TenantProfile,
+        document: dict[str, Any],
+        state: LifecycleState,
+        candidate: Candidate,
+        approval_id: str | None,
+    ) -> ApprovalUse | None:
+        """M8-06: where publishing takes two people, **raising the share of an enforce candidate
+        that was published without an approval takes the second one too**: it is the same
+        approval as promoting that candidate (``promote``), because without it one person
+        could take such a candidate to every conversation by raising its share. None for a
+        candidate published under an approval, and where the tenant takes one person. The
+        approval is spent by the raise; the promotion that may follow takes its own."""
+        if not approval_required(profile):
+            return None
+        if self._approvals is not None and await self._approvals.published_under_approval(
+            scope, candidate.version
+        ):
+            return None
+        history = await self._lifecycle.scoped(scope).events(scope.tenant_id)
+        drafted = [
+            e.draft_hash
+            for e in history
+            if e.action == "publish" and e.version == candidate.version and e.draft_hash
+        ]
+        try:
+            return await self._approval_use(
+                scope, decision, principal, profile, approval_id,
+                action="promote", draft_hash=drafted[-1] if drafted else None,
+                version=candidate.version, for_version=candidate.version, document=document,
+            )  # fmt: skip
+        except ApprovalRequiredError:
+            raise ShareNeedsApprovalError() from None
 
     async def promote(
         self, decision: AuthzDecision, principal: Principal, body: bytes = b""
@@ -516,6 +631,8 @@ class PublishService:
         unmet = self._tier_errors(profile, document)
         if unmet:
             raise DraftInvalidError(_convert(unmet))
+        if refused := await self._agent_profiles.enforce_errors(scope, document, state.active):
+            raise DraftInvalidError(refused)
         history = await store.events(scope.tenant_id)
         # R2: promoting a *shadow* candidate to enforce is what needs a second person. An
         # *enforce* candidate is the "raise the share of an approved version" case, but only when
@@ -542,7 +659,7 @@ class PublishService:
             use = await self._approval_use(
                 scope, decision, principal, profile, approval_id,
                 action="promote", draft_hash=drafted[-1] if drafted else None,
-                version=candidate.version, for_version=candidate.version,
+                version=candidate.version, for_version=candidate.version, document=document,
             )  # fmt: skip
         if candidate.mode == "enforce":
             if use is not None:
@@ -588,11 +705,41 @@ class PublishService:
 
     # ------------------------------------------------------------------ rollback and reads
 
+    async def _rollback_approval(
+        self,
+        scope: TenantScope,
+        decision: AuthzDecision,
+        principal: Principal,
+        running: dict[str, Any] | None,
+        target: dict[str, Any] | None,
+        *,
+        approval_id: str | None,
+        bundle_hash: str,
+        version: int,
+        for_version: int,
+    ) -> ApprovalUse | None:
+        """M8-06: where publishing takes two people, **a rollback that gives an agent a
+        loosening it doesn't have in the active version takes the second one too.** Without
+        it, one person could bring back, for the keys an agent has now, a loosening published
+        while the tenant took one. None for every other rollback, which one person makes."""
+        if not gained_loosenings(running, target):
+            return None
+        profile = await self._profile(scope)
+        try:
+            return await self._approval_use(
+                scope, decision, principal, profile, approval_id,
+                action="rollback", draft_hash=bundle_hash, version=version,
+                for_version=for_version, document=target,
+            )  # fmt: skip
+        except ApprovalRequiredError:
+            raise RollbackNeedsApprovalError() from None
+
     async def rollback(
-        self, decision: AuthzDecision, principal: Principal, version: int
+        self, decision: AuthzDecision, principal: Principal, version: int, body: bytes = b""
     ) -> PublishResult:
         scope = _scope_of(decision, ROLLBACK)
         self._check_actor(principal)
+        approval_id = parse_rollback_request(body)
         store = self._lifecycle.scoped(scope)
         state = await store.state(scope.tenant_id)
         known = {v.version: v for v in await store.versions(scope.tenant_id)}
@@ -610,22 +757,35 @@ class PublishService:
         target = await store.document(scope.tenant_id, version)
         if target is not None:
             await self._check_rollback_tier(scope, store, state, events, version, target)
+        running = (
+            None if state.active is None else await store.document(scope.tenant_id, state.active)
+        )
+        asked = partial(
+            self._rollback_approval, scope, decision, principal, running, target,
+            approval_id=approval_id, bundle_hash=known[version].bundle_hash, version=version,
+        )  # fmt: skip
         if target is not None and self._floor_below_minimum(target):
             return await self._rollback_repinned(
-                scope, decision, principal, store, state, version, target
+                scope, decision, principal, store, state, version, target, asked
             )
+        use = await asked(for_version=version)
         event = self._event(
             scope, decision, principal, "rollback", version,
             from_version=state.active, bundle_hash=known[version].bundle_hash,
-            becomes_active=True,
+            becomes_active=True, loosening=loosening_changes(running, target),
             abandoned_candidate=None if state.candidate is None else state.candidate.version,
+            note=self._approval_note(use),
         )  # fmt: skip
-        await store.rollback(scope.tenant_id, version, expected=state, event=event)
+        await store.rollback(
+            scope.tenant_id, version, expected=state, event=event,
+            **({} if use is None else {"approval": use}),
+        )  # fmt: skip
         await self._announce(scope, version, "rollback", active=True)
-        await self._notify(
-            scope, decision, principal, "rollback", version,
-            f"rolled back from v{state.active} to v{version}",
-        )  # fmt: skip
+        if use is None:
+            await self._notify(
+                scope, decision, principal, "rollback", version,
+                f"rolled back from v{state.active} to v{version}",
+            )  # fmt: skip
         return PublishResult(version, known[version].bundle_hash, "enforce", 100, "active")
 
     async def _check_rollback_tier(
@@ -638,7 +798,7 @@ class PublishService:
         target: dict[str, Any],
     ) -> None:
         """R4.1 wins over R2's rollback exemption: on a regulated tenant a rollback
-        target must meet the current tier's requirements. The rollback stays approval-free; the
+        target must meet the current tier's requirements. It adds no approval of its own; the
         version that is running keeps running even if a raise left it short."""
         profile = await self._profile(scope)
         if not profile.attributes.regulated:
@@ -680,6 +840,7 @@ class PublishService:
         state: Any,
         version: int,
         target: dict[str, Any],
+        asked: Callable[..., Awaitable[ApprovalUse | None]],
     ) -> PublishResult:
         """A rollback to a version on a floor below the minimum (R5.6): the tenant's own content
         comes back, on the current floor, as a new version that becomes active. The current
@@ -708,21 +869,27 @@ class PublishService:
         parsed = parse_bundle(document)
         bundle_hash = compiler.compile(parsed, profile.attributes).bundle_hash
         drops = tuple(d.as_dict() for d in result.drops)
+        use = await asked(for_version=new_version)
+        note = f"rollback to v{version} re-pinned from floor@{result.from_floor} to "
+        note += f"floor@{floor_version}; {len(drops)} override(s) dropped"
         event = self._event(
             scope, decision, principal, "rollback", new_version, from_version=state.active,
             bundle_hash=bundle_hash, becomes_active=True,
             abandoned_candidate=None if state.candidate is None else state.candidate.version,
-            note=f"rollback to v{version} re-pinned from floor@{result.from_floor} to "
-            f"floor@{floor_version}; {len(drops)} override(s) dropped",
+            note=_with_record(note, self._approval_note(use)),
             diff=bundle_diff(target, parsed.document), repin_floor=floor_version,
-            repin_drops=drops,
+            repin_drops=drops, loosening=loosening_changes(active, parsed.document),
         )  # fmt: skip
-        await store.activate_new(scope.tenant_id, parsed, bundle_hash, expected=state, event=event)
+        await store.activate_new(
+            scope.tenant_id, parsed, bundle_hash, expected=state, event=event,
+            **({} if use is None else {"approval": use}),
+        )  # fmt: skip
         await self._announce(scope, new_version, "rollback", active=True)
-        await self._notify(
-            scope, decision, principal, "rollback", new_version,
-            f"rolled back from v{state.active} to a re-pinned copy of v{version} (v{new_version})",
-        )  # fmt: skip
+        if use is None:
+            detail = f"rolled back from v{state.active} to a re-pinned copy of v{version}"
+            await self._notify(
+                scope, decision, principal, "rollback", new_version, f"{detail} (v{new_version})"
+            )
         return PublishResult(new_version, bundle_hash, "enforce", 100, "active")
 
     async def rollout_state(self, decision: AuthzDecision) -> dict[str, Any]:
@@ -778,6 +945,7 @@ class PublishService:
                     () if e is None else e.diff,
                     mode,
                     percent,
+                    () if e is None else e.loosening,
                 )
             )
         return views

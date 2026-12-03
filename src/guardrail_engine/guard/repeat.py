@@ -25,6 +25,17 @@ caller (it is a rollout control, not a security boundary), so a sender could cha
 try, and a verified context has no subject claim to use instead. The counters are the tenant's
 own: the key starts with the tenant id, and each tenant has its own bound on the keys it may hold.
 
+**Agent profiles** (M8-06). All of a tenant's agents share one count, under the key above. A
+block that **only an agent profile's own rules** made is counted under that key **and the
+profile's name** instead, so that it refuses nobody else's content. A check is refused once the
+shared count and its own profile's **together** reach the threshold. A block that any floor,
+pack or tenant rule made, and a provider's refusal, is shared. Only a profile with rules of its
+own at the guard point has a count: the others are asked what the tenant's agents are asked.
+**One call for a key is in flight at a time, across all of them, but the open mark is each
+profile's own:** an allow under one set of questions says nothing about another's, and without
+that, copies sent at once by an agent of another profile would each be a fresh draw against its
+rules.
+
 **What counts.** A final verdict whose decision is ``block`` and whose reason is ``policy`` (the
 model answered and fusion blocked), or whose reason is ``provider_safety`` (the provider refused
 the content), whether it ended as a block or, at a guard point with an escalate-only rule, as an
@@ -39,10 +50,10 @@ kept blocked for ever by resubmitting it: when the blocks that count have aged o
 the next submission goes to the model again.
 
 **Where the counters live.** Behind :class:`RepeatAttemptStore`. The in-process
-:class:`InMemoryRepeatAttempts` is per replica and is lost on restart (a sender gets a fresh count
-from each replica); a store shared across service replicas can replace it (deferred, M7-10
-step 5). A store that fails never changes a
-verdict: the check goes on to the model as it did before this module existed.
+:class:`InMemoryRepeatAttempts` is per copy and is lost on restart, so it is for a single copy. The
+store that several copies share (M7-10 step 5, :mod:`guardrail_engine.shared`) counts across them,
+and is also :class:`RepeatClaims`: single flight then holds across copies too. A store that fails
+never changes a verdict: the check goes on to the model as it did before this module existed.
 """
 
 from __future__ import annotations
@@ -53,18 +64,32 @@ import logging
 import re
 import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import NamedTuple, Protocol
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 from guardrail_engine.deterministic.rules import (
     REPEAT_ATTEMPT_RULE,
     DeterministicAction,
     DeterministicKind,
 )
-from guardrail_engine.guard.verdict import Decision, DeterministicHit, Reason, Verdict
+from guardrail_engine.guard.verdict import Action, Decision, DeterministicHit, Reason, Verdict
+from guardrail_engine.shared.link import SharedStoreUnavailable
 
 logger = logging.getLogger(__name__)
+
+CLAIM_POLL_S = 0.05
+"""How often a submission waiting on another copy's claim asks again."""
+CLAIM_MARGIN_S = 1.0
+"""How long past its check's time a claim lasts, if the copy holding it never gives it back."""
+
+
+def _store_failed(exc: Exception, message: str) -> None:
+    """Log a store's failure. A shared store that is down was already reported once by its
+    link, so it isn't logged again for every check."""
+    if not isinstance(exc, SharedStoreUnavailable):
+        logger.error(message, exc_info=exc)
+
 
 _WHITESPACE = re.compile(r"\s+")
 
@@ -140,6 +165,13 @@ class RepeatSlot:
     tool: str | None
     key: str
     bundle_hash: str = ""
+    profile: str | None = None
+    """The check's agent profile, if it has rules of its own here (M8-06)."""
+
+    @property
+    def shared(self) -> RepeatSlot:
+        """The slot all of the tenant's agents share: this one without a profile."""
+        return self if self.profile is None else replace(self, profile=None)
 
 
 def repeat_hit(count: int) -> DeterministicHit:
@@ -150,6 +182,19 @@ def repeat_hit(count: int) -> DeterministicHit:
         action=DeterministicAction.BLOCK,
         layer="floor",
         count=count,
+    )
+
+
+def made_by_profile_alone(verdict: Verdict, rules: Mapping[str, Any]) -> bool:
+    """Whether a counted block is **only** an agent profile's own rules' (M8-06): the model
+    answered, and every enforcing rule that blocks is one of them. ``rules``: the deciding
+    policy's compiled rules. A provider's refusal is no rule's, and a block no rule here
+    explains is taken as shared."""
+    if verdict.reason is not Reason.POLICY or verdict.decision is not Decision.BLOCK:
+        return False
+    blocking = [f for f in verdict.fired if f.mode == "enforce" and f.action is Action.BLOCK]
+    return bool(blocking) and all(
+        getattr(rules.get(f.key), "profile", None) is not None for f in blocking
     )
 
 
@@ -165,11 +210,30 @@ def counts_as_block(verdict: Verdict) -> bool:
 
 class RepeatAttemptStore(Protocol):
     async def blocked(self, slot: RepeatSlot, now: float) -> int:
-        """How many counted blocks of ``slot`` are within the window ending at ``now``."""
+        """How many counted blocks of ``slot`` are within the window ending at ``now``: the
+        shared slot's, **and with a profile, that profile's own too.**"""
         ...
 
     async def note_block(self, slot: RepeatSlot, now: float) -> None:
-        """Count one block of ``slot`` at ``now``."""
+        """Count one block at ``now`` under ``slot`` as it is: the shared one, or a
+        profile's own."""
+        ...
+
+
+@runtime_checkable
+class RepeatClaims(Protocol):
+    """A store that several copies share, which can also let only one of them at a time send a
+    slot's content to the model. Without it, *n* copies could each send the same content at
+    once."""
+
+    async def claim(self, slot: RepeatSlot, ttl_s: float) -> tuple[str | None, int]:
+        """Take the call of ``slot``'s **shared** slot for at most ``ttl_s``, and count
+        ``slot``'s blocks as :meth:`RepeatAttemptStore.blocked` does, in one step: a token to
+        give back with (None while another copy holds the call), and the count."""
+        ...
+
+    async def unclaim(self, slot: RepeatSlot, token: str) -> None:
+        """Give back the call of ``slot``'s shared slot, if ``token`` still holds it."""
         ...
 
 
@@ -179,7 +243,7 @@ class InMemoryRepeatAttempts:
 
     def __init__(self, config: RepeatConfig | None = None) -> None:
         self._config = config or RepeatConfig()
-        self._tenants: dict[str, OrderedDict[tuple[str, str | None, str, str], deque[float]]] = {}
+        self._tenants: dict[str, OrderedDict[tuple[str | None, ...], deque[float]]] = {}
         self._total = 0
         self._tick = 0
         self._newest: dict[str, int] = {}
@@ -195,11 +259,20 @@ class InMemoryRepeatAttempts:
         while times and times[0] <= horizon:
             times.popleft()
 
+    @staticmethod
+    def _ident(slot: RepeatSlot) -> tuple[str | None, ...]:
+        return (slot.guard_point, slot.tool, slot.key, slot.bundle_hash, slot.profile)
+
     async def blocked(self, slot: RepeatSlot, now: float) -> int:
+        count = self._held(slot.shared, now)
+        return count if slot.profile is None else count + self._held(slot, now)
+
+    def _held(self, slot: RepeatSlot, now: float) -> int:
+        """The blocks counted under ``slot`` itself within the window."""
         slots = self._tenants.get(slot.tenant_id)
         if slots is None:
             return 0
-        ident = (slot.guard_point, slot.tool, slot.key, slot.bundle_hash)
+        ident = self._ident(slot)
         times = slots.get(ident)
         if times is None:
             return 0
@@ -217,7 +290,7 @@ class InMemoryRepeatAttempts:
         slots = self._tenants.setdefault(slot.tenant_id, OrderedDict())
         self._tick += 1
         self._newest[slot.tenant_id] = self._tick
-        ident = (slot.guard_point, slot.tool, slot.key, slot.bundle_hash)
+        ident = self._ident(slot)
         times = slots.get(ident)
         if times is None:
             times = slots[ident] = deque()
@@ -272,6 +345,13 @@ class RepeatAttempts:
     each other. An escalation doesn't open it: content that sometimes escalates and sometimes
     blocks goes one call at a time, and its blocks count.
 
+    **Across copies** (a store that is :class:`RepeatClaims`), the submission that holds this
+    copy's flight also takes the slot's claim in the store, and asks again every
+    :data:`CLAIM_POLL_S` while another copy holds it. A claim expires by itself shortly after the
+    check's time, so a copy that dies can't hold content. An open slot stays this copy's own, and
+    closes when the store counts a block it didn't count when the slot opened: another copy's.
+    While the store is down there is no claim, and no count either.
+
     **The count always comes first.** At the threshold a submission is refused whatever the open
     state: an open slot only spares the wait. A block noted on an open slot closes it again, so
     after an allow the next blocks go back through single flight. The table of calls in flight
@@ -285,9 +365,16 @@ class RepeatAttempts:
     ) -> None:
         self.config = config or RepeatConfig()
         self._store = store or InMemoryRepeatAttempts(self.config)
+        self._claims = self._store if isinstance(self._store, RepeatClaims) else None
         self._flights: dict[RepeatSlot, asyncio.Event] = {}
-        self._open: OrderedDict[RepeatSlot, float] = OrderedDict()
-        """Slots a model call has allowed, until when. Bounded like the store."""
+        self._open: OrderedDict[RepeatSlot, dict[str | None, tuple[float, int]]] = OrderedDict()
+        """By shared slot, and in it by profile: those a model call has allowed, until when,
+        and the blocks counted when that call was sent. Bounded like the store."""
+        self._counted: dict[RepeatSlot, int] = {}
+        """For each call in flight, the blocks counted when it was sent."""
+        self._held: dict[RepeatSlot, str] = {}
+        """The claims this copy holds in the shared store."""
+        self._unclaiming: set[asyncio.Task[None]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -307,16 +394,17 @@ class RepeatAttempts:
         tool: str | None,
         content: str,
         bundle_hash: str = "",
+        profile: str | None = None,
     ) -> RepeatSlot:
-        return RepeatSlot(tenant_id, guard_point, tool, repeat_key(content), bundle_hash)
+        return RepeatSlot(tenant_id, guard_point, tool, repeat_key(content), bundle_hash, profile)
 
     async def refusal(self, slot: RepeatSlot, now: float) -> int | None:
         """The number of counted blocks when ``slot`` is to be refused, else None. Never raises:
         a store that fails means no refusal."""
         try:
             count = await self._store.blocked(slot, now)
-        except Exception:
-            logger.exception("the repeat-attempt store could not be read; the check goes on")
+        except Exception as exc:
+            _store_failed(exc, "the repeat-attempt store could not be read; the check goes on")
             return None
         return count if count >= self.config.threshold else None
 
@@ -327,18 +415,24 @@ class RepeatAttempts:
         waited = False
         while True:
             now = clock()
+            if self._claims is not None and self._free(slot, now):
+                # Nothing here to wait for: the claim counts the blocks too, in one trip.
+                return await self._fly(slot, clock, deadline, waited)
             try:
                 count = await self._store.blocked(slot, now)
-            except Exception:
-                logger.exception("the repeat-attempt store could not be read; the check goes on")
+            except Exception as exc:
+                _store_failed(exc, "the repeat-attempt store could not be read; the check goes on")
                 return Gate("go", waited=waited)
             if count >= self.config.threshold:
                 return Gate("refuse", count, waited=waited)  # first, whatever the open state
-            if self._open.get(slot, 0.0) > now:
+            if self._is_open(slot, now, count):
                 return Gate("go", waited=waited)
-            flight = self._flights.get(slot)
+            flight = self._flights.get(slot.shared)
             if flight is None:
-                self._flights[slot] = asyncio.Event()
+                if self._claims is not None:
+                    return await self._fly(slot, clock, deadline, waited)
+                self._flights[slot.shared] = asyncio.Event()
+                self._counted[slot.shared] = count
                 return Gate("go", owner=True, waited=waited)
             left = deadline - clock()
             if left <= 0:
@@ -349,31 +443,110 @@ class RepeatAttempts:
             except TimeoutError:
                 return Gate("timeout", waited=True)
 
-    def release(self, slot: RepeatSlot, clock: Callable[[], float], *, allowed: bool) -> None:
-        """The call in flight on ``slot`` is over: wake the submissions waiting for it. If it
-        **allowed** the content (an escalation is not an allow), the slot is open for the window.
-        Never raises."""
-        event = self._flights.pop(slot, None)
-        if allowed:
-            now = clock()
-            self._open[slot] = now + self.config.window_s
-            self._open.move_to_end(slot)
-            while len(self._open) > self.config.max_keys or (
-                self._open and next(iter(self._open.values())) <= now
-            ):
-                self._open.popitem(last=False)
+    def _is_open(self, slot: RepeatSlot, now: float, count: int) -> bool:
+        """Whether a call has allowed ``slot`` within the window. With a shared store, a count
+        above the one the allowing call was sent with is another copy's block: not open."""
+        until, counted = self._open.get(slot.shared, {}).get(slot.profile, (0.0, 0))
+        return until > now and (self._claims is None or count <= counted)
+
+    def _free(self, slot: RepeatSlot, now: float) -> bool:
+        """This copy has no call in flight on ``slot`` and doesn't hold it open."""
+        marks = self._open.get(slot.shared, {})
+        return slot.shared not in self._flights and marks.get(slot.profile, (0.0, 0))[0] <= now
+
+    async def _fly(
+        self, slot: RepeatSlot, clock: Callable[[], float], deadline: float, waited: bool
+    ) -> Gate:
+        """Take this copy's flight on ``slot``, and then the claim across the copies."""
+        self._flights[slot.shared] = asyncio.Event()
+        try:
+            gate = await self._claim(slot, clock, deadline, waited)
+        except BaseException:
+            self._land(slot)  # cancelled while taking the claim: nothing was sent
+            raise
+        if not gate.owner:
+            self._land(slot)
+        return gate
+
+    async def _claim(
+        self, slot: RepeatSlot, clock: Callable[[], float], deadline: float, waited: bool
+    ) -> Gate:
+        """This copy's flight on ``slot``, made the only one across the copies: waits while
+        another copy holds the claim, within the check's time. A store that fails means this
+        copy's own single flight only."""
+        claims = self._claims
+        assert claims is not None
+        while True:
+            left = max(0.0, deadline - clock())
+            try:
+                # The copy that held the claim notes its block before giving it back.
+                token, count = await claims.claim(slot, left + CLAIM_MARGIN_S)
+                if token is not None:
+                    self._held[slot.shared] = token
+            except Exception as exc:
+                _store_failed(exc, "the repeat-attempt claim failed; the check goes on")
+                return Gate("go", owner=True, waited=waited)
+            if count >= self.config.threshold:
+                return Gate("refuse", count, waited=waited)
+            self._counted[slot.shared] = count
+            if token is not None:
+                return Gate("go", owner=True, waited=waited)
+            if left <= 0:
+                return Gate("timeout", waited=True)
+            waited = True
+            await asyncio.sleep(min(CLAIM_POLL_S, left))
+
+    def _land(self, slot: RepeatSlot) -> None:
+        """End this copy's flight on ``slot``: give back its claim, if it holds one, and wake
+        the submissions waiting here."""
+        event = self._flights.pop(slot.shared, None)
+        self._counted.pop(slot.shared, None)
+        token = self._held.pop(slot.shared, None)
+        if token is not None:
+            task = asyncio.get_running_loop().create_task(self._unclaim(slot, token))
+            self._unclaiming.add(task)
+            task.add_done_callback(self._unclaiming.discard)
         if event is not None:
             event.set()
+
+    async def _unclaim(self, slot: RepeatSlot, token: str) -> None:
+        try:
+            assert self._claims is not None
+            await self._claims.unclaim(slot, token)
+        except Exception as exc:  # it expires by itself
+            _store_failed(exc, "the repeat-attempt claim could not be given back")
+
+    def release(self, slot: RepeatSlot, clock: Callable[[], float], *, allowed: bool) -> None:
+        """The call in flight on ``slot`` is over: wake the submissions waiting for it. If it
+        **allowed** the content (an escalation is not an allow), the slot is open for the window,
+        to the same profile. Never raises."""
+        if allowed:
+            now = clock()
+            base = slot.shared
+            marks = self._open.setdefault(base, {})
+            marks[slot.profile] = (now + self.config.window_s, self._counted.get(base, 0))
+            self._open.move_to_end(base)
+            while len(self._open) > self.config.max_keys or (
+                self._open and all(u <= now for u, _ in next(iter(self._open.values())).values())
+            ):
+                self._open.popitem(last=False)
+        self._land(slot)
 
     def detail(self, count: int) -> str:
         """The refusal's reason, in the engine's words: no content, no key."""
         minutes = max(1, round(self.config.window_s / 60))
         return f"this content was blocked {count} times in the last {minutes} minutes"
 
-    async def note(self, slot: RepeatSlot, now: float) -> None:
-        """Count one block, and close the slot if an allow had opened it. Never raises."""
-        self._open.pop(slot, None)
+    async def note(self, slot: RepeatSlot, now: float, *, own: bool = False) -> None:
+        """Count one block of a check in ``slot``, and close what an allow had opened. ``own``:
+        only its profile's own rules made it, so it is counted, and closes, for that profile
+        alone. Otherwise it is shared and closes the slot for every profile. Never raises."""
+        counted = slot if own and slot.profile is not None else slot.shared
+        if counted.profile is None:
+            self._open.pop(counted, None)
+        else:
+            self._open.get(slot.shared, {}).pop(counted.profile, None)
         try:
-            await self._store.note_block(slot, now)
-        except Exception:
-            logger.exception("the repeat-attempt store could not be written")
+            await self._store.note_block(counted, now)
+        except Exception as exc:
+            _store_failed(exc, "the repeat-attempt store could not be written")

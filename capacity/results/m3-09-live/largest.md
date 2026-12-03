@@ -1,0 +1,62 @@
+[
+ {
+  "cell": "input_full_x200_seq",
+  "concurrency": 1,
+  "measured": 500,
+  "answered": 500,
+  "failed": 0,
+  "p50_ms": 722.42,
+  "p95_ms": 944.52,
+  "p99_ms": 1292.07,
+  "max_ms": 2137.11,
+  "expected_p50_ms": 1180.0000000000002,
+  "attempt_deadline_ms": 1888.0000000000005,
+  "over_deadline": 2,
+  "tokens_reported": 13226546
+ },
+ {
+  "cell": "input_full_x200_c4",
+  "concurrency": 4,
+  "measured": 500,
+  "answered": 499,
+  "failed": 1,
+  "p50_ms": 730.97,
+  "p95_ms": 902.56,
+  "p99_ms": 1555.82,
+  "max_ms": 6675.0,
+  "expected_p50_ms": 1180.0000000000002,
+  "attempt_deadline_ms": 1888.0000000000005,
+  "over_deadline": 3,
+  "tokens_reported": 13200093
+ },
+ {
+  "cell": "critical_full_x50_seq",
+  "concurrency": 1,
+  "measured": 500,
+  "answered": 500,
+  "failed": 0,
+  "p50_ms": 546.6,
+  "p95_ms": 711.2,
+  "p99_ms": 850.56,
+  "max_ms": 1834.03,
+  "expected_p50_ms": 880.0,
+  "attempt_deadline_ms": 1408.0,
+  "over_deadline": 1,
+  "tokens_reported": 5636046
+ },
+ {
+  "cell": "critical_full_x50_c4",
+  "concurrency": 4,
+  "measured": 500,
+  "answered": 500,
+  "failed": 0,
+  "p50_ms": 550.69,
+  "p95_ms": 711.62,
+  "p99_ms": 967.41,
+  "max_ms": 1598.49,
+  "expected_p50_ms": 880.0,
+  "attempt_deadline_ms": 1408.0,
+  "over_deadline": 1,
+  "tokens_reported": 5636046
+ }
+]

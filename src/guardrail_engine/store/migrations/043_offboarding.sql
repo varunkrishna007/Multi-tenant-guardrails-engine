@@ -102,12 +102,25 @@ CREATE TABLE IF NOT EXISTS offboarding_receipts (
                        'tenant_golden_examples',
                        'tenant_golden_sets', 'tenant_calibration_scores',
                        'tenant_calibration_outcomes', 'tenant_calibration_targets',
-                       'tenant_drafts', 'tenant_candidates', 'tenant_tools')),
+                       'tenant_drafts', 'tenant_candidates', 'tenant_tools',
+                       'tenant_agent_names', 'tenant_agent_changes', 'agent_runs',
+                       'tenant_known_payees')),
     data_class     text        NOT NULL CHECK (data_class IN ('B', 'C', 'D', 'E', 'G', 'W')),
     deleted_count  integer     NOT NULL CHECK (deleted_count >= 0),
     batch          integer     NOT NULL CHECK (batch >= 1),
     resweep        boolean     NOT NULL DEFAULT false
 );
+
+-- A database made before a table was added keeps the older list: replace it.
+ALTER TABLE offboarding_receipts DROP CONSTRAINT IF EXISTS offboarding_receipts_table_name_check;
+ALTER TABLE offboarding_receipts ADD CONSTRAINT offboarding_receipts_table_name_check CHECK (
+    table_name IN (
+        'decision_record_rules', 'decision_records', 'usage_events', 'tenant_shadow_agreement',
+        'delivery_outbox', 'escalation_items', 'escalation_items.content', 'stored_content',
+        'nightly_redteam_results', 'tenant_golden_examples', 'tenant_golden_sets',
+        'tenant_calibration_scores', 'tenant_calibration_outcomes', 'tenant_calibration_targets',
+        'tenant_drafts', 'tenant_candidates', 'tenant_tools', 'tenant_agent_names',
+        'tenant_agent_changes', 'agent_runs', 'tenant_known_payees'));
 
 CREATE INDEX IF NOT EXISTS offboarding_receipts_by_tenant ON offboarding_receipts (tenant_id, id);
 CREATE INDEX IF NOT EXISTS offboarding_receipts_by_run ON offboarding_receipts (run_id, id);
@@ -301,6 +314,10 @@ BEGIN
         WHEN 'tenant_drafts' THEN 'W'
         WHEN 'tenant_candidates' THEN 'W'
         WHEN 'tenant_tools' THEN 'W'
+        WHEN 'tenant_agent_names' THEN 'W'
+        WHEN 'tenant_agent_changes' THEN 'W'
+        WHEN 'agent_runs' THEN 'W'
+        WHEN 'tenant_known_payees' THEN 'W'
     END;
     IF v_class IS NULL THEN
         RAISE EXCEPTION 'that table is not an offboarding table'
@@ -440,6 +457,30 @@ BEGIN
                 SELECT ctid FROM %1$I.tenant_tools WHERE tenant_id = p_tenant_id
                 LIMIT p_limit FOR UPDATE SKIP LOCKED)) RETURNING 1)
         SELECT count(*)::integer INTO n FROM gone;
+    ELSIF p_table = 'tenant_agent_names' THEN  -- M8-04 step 5
+        WITH gone AS (
+            DELETE FROM %1$I.tenant_agent_names WHERE ctid = ANY (ARRAY(
+                SELECT ctid FROM %1$I.tenant_agent_names WHERE tenant_id = p_tenant_id
+                LIMIT p_limit FOR UPDATE SKIP LOCKED)) RETURNING 1)
+        SELECT count(*)::integer INTO n FROM gone;
+    ELSIF p_table = 'tenant_agent_changes' THEN  -- M8-04 step 5
+        WITH gone AS (
+            DELETE FROM %1$I.tenant_agent_changes WHERE ctid = ANY (ARRAY(
+                SELECT ctid FROM %1$I.tenant_agent_changes WHERE tenant_id = p_tenant_id
+                LIMIT p_limit FOR UPDATE SKIP LOCKED)) RETURNING 1)
+        SELECT count(*)::integer INTO n FROM gone;
+    ELSIF p_table = 'agent_runs' THEN  -- M8-04 step 6
+        WITH gone AS (
+            DELETE FROM %1$I.agent_runs WHERE ctid = ANY (ARRAY(
+                SELECT ctid FROM %1$I.agent_runs WHERE tenant_id = p_tenant_id
+                LIMIT p_limit FOR UPDATE SKIP LOCKED)) RETURNING 1)
+        SELECT count(*)::integer INTO n FROM gone;
+    ELSIF p_table = 'tenant_known_payees' THEN  -- M6-04 step 4
+        WITH gone AS (
+            DELETE FROM %1$I.tenant_known_payees WHERE ctid = ANY (ARRAY(
+                SELECT ctid FROM %1$I.tenant_known_payees WHERE tenant_id = p_tenant_id
+                LIMIT p_limit FOR UPDATE SKIP LOCKED)) RETURNING 1)
+        SELECT count(*)::integer INTO n FROM gone;
     END IF;
 
     -- The receipts, in the same transaction as the delete: a receipt for batch 1 even when
@@ -527,7 +568,11 @@ BEGIN
      OR EXISTS (SELECT 1 FROM %1$I.tenant_calibration_targets WHERE tenant_id = p_tenant_id)
      OR EXISTS (SELECT 1 FROM %1$I.tenant_drafts WHERE tenant_id = p_tenant_id)
      OR EXISTS (SELECT 1 FROM %1$I.tenant_candidates WHERE tenant_id = p_tenant_id)
-     OR EXISTS (SELECT 1 FROM %1$I.tenant_tools WHERE tenant_id = p_tenant_id);
+     OR EXISTS (SELECT 1 FROM %1$I.tenant_tools WHERE tenant_id = p_tenant_id)
+     OR EXISTS (SELECT 1 FROM %1$I.tenant_agent_names WHERE tenant_id = p_tenant_id)
+     OR EXISTS (SELECT 1 FROM %1$I.tenant_agent_changes WHERE tenant_id = p_tenant_id)
+     OR EXISTS (SELECT 1 FROM %1$I.agent_runs WHERE tenant_id = p_tenant_id)
+     OR EXISTS (SELECT 1 FROM %1$I.tenant_known_payees WHERE tenant_id = p_tenant_id);
     PERFORM set_config('app.tenant_id', coalesce(v_prev, ''), true);
     IF v_left THEN
         RETURN 'remaining';

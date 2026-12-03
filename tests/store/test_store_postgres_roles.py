@@ -40,11 +40,13 @@ async def test_app_role_is_not_a_superuser_and_owns_neither_table(app_pool, app_
         "SELECT tableowner FROM pg_tables WHERE schemaname = current_schema()"
     )
     assert (
-        len(owners) == 39
+        len(owners) == 48
     )  # policy 2, directory 2, drafts 2, golden 3, lifecycle 2, tools 2, platform 4,
     # calibration 4, delivery 2, retention 2, shadow agreement 1, decision records 1, escalation 2,
     # approvals 2, offboarding 4 (receipts, completions, usage summaries, sweeps), stored content 2
-    # (the rows and the read audit), nightly red-team results 1 and quarantine events 1
+    # and the agent registrar's 3 (keys, names, changes)
+    # (the rows and the read audit), nightly red-team results 1, quarantine events 1 and agent
+    # registry 2 and the end-user key row 1
     assert await app_pool.fetchval("SELECT current_user") not in {r[0] for r in owners}
 
 
@@ -111,6 +113,13 @@ async def test_grants_script_can_be_applied_again_and_removes_extra_privileges(
         role,
     )
     assert [tuple(r) for r in granted] == [
+        ("agent_keys", "DELETE"),
+        ("agent_keys", "INSERT"),
+        ("agent_keys", "SELECT"),
+        ("agent_registrations", "INSERT"),
+        ("agent_registrations", "SELECT"),
+        ("agent_registry_audit", "INSERT"),
+        ("agent_registry_audit", "SELECT"),
         ("decision_record_rules", "INSERT"),
         ("decision_record_rules", "SELECT"),
         ("decision_records", "INSERT"),
@@ -119,6 +128,7 @@ async def test_grants_script_can_be_applied_again_and_removes_extra_privileges(
         ("delivery_outbox", "INSERT"),
         ("delivery_outbox", "SELECT"),
         ("delivery_outbox", "UPDATE"),
+        ("end_user_key_epoch", "SELECT"),
         ("escalation_audit", "INSERT"),
         ("escalation_audit", "SELECT"),
         ("escalation_items", "INSERT"),
@@ -145,6 +155,10 @@ async def test_grants_script_can_be_applied_again_and_removes_extra_privileges(
         ("stored_content", "SELECT"),
         ("stored_content_audit", "INSERT"),
         ("stored_content_audit", "SELECT"),
+        ("tenant_agent_changes", "INSERT"),
+        ("tenant_agent_changes", "SELECT"),
+        ("tenant_agent_names", "INSERT"),
+        ("tenant_agent_names", "SELECT"),
         ("tenant_approval_audit", "INSERT"),
         ("tenant_approval_audit", "SELECT"),
         ("tenant_approvals", "INSERT"),
@@ -173,6 +187,11 @@ async def test_grants_script_can_be_applied_again_and_removes_extra_privileges(
         ("tenant_golden_examples", "SELECT"),
         ("tenant_golden_sets", "INSERT"),
         ("tenant_golden_sets", "SELECT"),
+        ("tenant_known_payee_audit", "INSERT"),
+        ("tenant_known_payee_audit", "SELECT"),
+        ("tenant_known_payees", "DELETE"),
+        ("tenant_known_payees", "INSERT"),
+        ("tenant_known_payees", "SELECT"),
         ("tenant_publish_audit", "INSERT"),
         ("tenant_publish_audit", "SELECT"),
         ("tenant_shadow_agreement", "INSERT"),

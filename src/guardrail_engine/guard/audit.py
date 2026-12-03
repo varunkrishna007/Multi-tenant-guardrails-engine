@@ -43,11 +43,12 @@ from guardrail_engine.guard.verdict import (
 )
 from guardrail_engine.policy.catalog import STANDARD_RETENTION
 
-AUDIT_RECORD_SCHEMA_VERSION = 7
+AUDIT_RECORD_SCHEMA_VERSION = 10
 """2: M1-14's ``redaction`` and ``pii_redacted`` and M1-15's ``in_flight_at_start``,
 ``capacity_limited`` and ``retry_after_ms``. 3: M3-01's ``deterministic``. 4: M3-03's
 ``model_skipped``. 5: M3-04's ``chunks``. 6: M4-10's ``max_action`` on each rule's evaluation.
-7: M7-11's ``degraded``."""
+7: M7-11's ``degraded``. 8: M6-04's ``would_be`` on a logged money-limit hit. 9: M8-04's
+``agent_id``. 10: M8-06's ``agent_profile``."""
 
 FALLBACK_RETENTION_DAYS = STANDARD_RETENTION.records_max_days
 """Class B retention for a record whose verdict doesn't say (a verdict built outside the
@@ -91,6 +92,12 @@ class AuditRecord(_Frozen):
 
     request_id: str
     tenant_id: str | None
+    agent_id: str | None = None
+    """M8-04 (schema 9): the agent the verified context named, or None. Defaulted so records
+    written earlier still load."""
+    agent_profile: str | None = None
+    """M8-06 (schema 10): the agent profile of the deciding version that judged the check, or
+    None for the tenant's policy alone. Defaulted so records written earlier still load."""
     claimed_tenant_id: str | None
     guard_point: str
 
@@ -205,6 +212,8 @@ class AuditRecord(_Frozen):
             retain_until=verdict.checked_at + timedelta(days=retention_days),
             request_id=verdict.request_id,
             tenant_id=verdict.tenant_id,
+            agent_id=verdict.agent_id,
+            agent_profile=verdict.agent_profile,
             claimed_tenant_id=verdict.claimed_tenant_id,
             guard_point=verdict.guard_point,
             bundle_version=verdict.bundle_version,

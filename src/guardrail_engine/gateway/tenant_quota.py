@@ -108,6 +108,7 @@ shares. Time is passed in by the caller, so a test controls it completely.
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
@@ -119,6 +120,14 @@ from guardrail_engine.gateway.token_rate import (
     DEFAULT_BURST_CAPACITY_S as PROJECT_BURST_CAPACITY_S,
 )
 from guardrail_engine.gateway.token_rate import (
+    BucketAmount,
+    CounterLimit,
+    LimitOver,
+    RatePost,
+    RatePosted,
+    RateTake,
+    RateTaken,
+    SpendAmount,
     TokenRateConfig,
     TokenRateStore,
     pacific_day_key,
@@ -139,6 +148,10 @@ NON_PRODUCTION_CONSUMERS = (CONSUMER_TEST, CONSUMER_CALIBRATION, CONSUMER_RED_TE
 """The non-production consumers of the project's quota (M0-03 (c), M3-08): the test endpoint,
 calibration runs, red-team runs and shadow candidates."""
 
+SHARE_PREFIX = "tq:"
+"""How the rate store's key of a share begins (a tenant's, or a non-production consumer's), apart
+from a project's own, whose key is its id. A shared store divides the shares by the number of
+copies while it is down (M7-10 step 5)."""
 CAUSE_TENANT_TOKENS = "tenant_tokens"
 CAUSE_TENANT_CHECKS = "tenant_checks"
 CAUSE_TENANT_DAILY = "tenant_daily"
@@ -527,7 +540,10 @@ class CheckGroup:
     * **One place in the fair queue.** The chunks share one virtual start and finish time, and
       the group's whole cost is charged to the tenant's line once, so a chunk is never put
       behind its own siblings. Each chunk still needs its own in-flight slot, and counts as a
-      waiter toward the tenant's share of the queue: the per-key limits bind them as any calls."""
+      waiter toward the tenant's share of the queue: the per-key limits bind them as any calls.
+    * **Part-sent.** :attr:`sent` holds the chunks whose calls have gone to the provider. Once
+      one has, the gateway no longer holds the others to the queue allowance: they wait as long
+      as the check's budget covers the call."""
 
     tokens: tuple[int, ...]
     """Each chunk call's estimated API tokens, in submission order."""
@@ -536,10 +552,18 @@ class CheckGroup:
     refusal: QuotaRefusal | None = None
     tag: tuple[float, float] | None = None
     """The group's shared (start, finish) in the fair queue, set when its first chunk queues."""
+    charging: asyncio.Future[None] | None = None
+    """The group's charge while it waits on a store reached over a network."""
     room_checked: bool = False
     room_refusal: str | None = None
     """Set by the first chunk to arrive when the queue could not take every chunk (the
     refusal message); every chunk is then refused ``admission_queue_full`` and none is sent."""
+    sent: set[int] = field(default_factory=set)
+    """The indexes of the chunks whose provider calls have been sent."""
+
+    def sibling_sent(self, index: int) -> bool:
+        """Whether a chunk other than ``index`` has been sent."""
+        return any(other != index for other in self.sent)
 
     @property
     def total_tokens(self) -> int:
@@ -617,6 +641,10 @@ def _whole(limit: float) -> int:
     return max(1, math.floor(limit + 1e-9))
 
 
+ChargePlan = tuple[RateTake, Callable[[RateTaken], "QuotaCharge | QuotaRefusal | LimitOver"]]
+"""A charge as the step to ask the rate store for, and how to read its answer."""
+
+
 class ConsumerAllowances:
     """The non-production consumers' allowances (M3-08): tokens a minute, requests a
     minute, requests a day and monthly spend, each a fraction of the project's figure, over the
@@ -647,8 +675,12 @@ class ConsumerAllowances:
     def enabled(self) -> bool:
         return self._project is not None
 
+    def store(self) -> TokenRateStore:
+        """The store the allowances are kept in (the project's limiter's)."""
+        return self._store()
+
     def _key(self, kind: str, consumer: str) -> str:
-        return f"tq:{kind}:{self.project_id}:{consumer}"
+        return f"{SHARE_PREFIX}{kind}:{self.project_id}:{consumer}"
 
     def _applies(self, consumer: str) -> bool:
         return (
@@ -686,17 +718,28 @@ class ConsumerAllowances:
         assert self._project is not None
         return self.fractions[consumer] * self._project.monthly_spend_cap_usd
 
-    def daily_refusal(self, consumer: str) -> QuotaRefusal | None:
-        """The consumer's calls sent today are at its share of the project's daily count."""
-        if not self._applies(consumer):
-            return None
-        wall = self._wall_clock()
+    def _daily(self, consumer: str, wall: datetime) -> CounterLimit:
+        return CounterLimit(
+            "requests", self._key("nd", consumer), pacific_day_key(wall), self.daily_limit(consumer)
+        )
+
+    def _monthly(self, consumer: str, wall: datetime) -> CounterLimit:
+        return CounterLimit(
+            "spend",
+            self._key("nm", consumer),
+            pacific_month_key(wall),
+            self.monthly_limit_usd(consumer),
+        )
+
+    def daily_guard(self, consumer: str) -> CounterLimit | None:
+        """The consumer's day, as a step asks for it; None when nothing is enforced for it."""
+        return self._daily(consumer, self._wall_clock()) if self._applies(consumer) else None
+
+    def daily_refused(self, consumer: str) -> QuotaRefusal:
         limit = self.daily_limit(consumer)
-        if self._store().requests(self._key("nd", consumer), pacific_day_key(wall)) < limit:
-            return None
         return QuotaRefusal(
             CAUSE_CONSUMER,
-            seconds_until_pacific_midnight(wall),
+            seconds_until_pacific_midnight(self._wall_clock()),
             f"quota_exhausted: the {consumer} allowance of {limit} requests a day "
             f"({self.fractions[consumer]:.0%} of the project's) is used up until midnight "
             "Pacific; model not called",
@@ -704,17 +747,11 @@ class ConsumerAllowances:
             limit=ALLOWANCE_REQUESTS_PER_DAY,
         )
 
-    def monthly_refusal(self, consumer: str) -> QuotaRefusal | None:
-        """The consumer's spend this month is at its share of the project's cap."""
-        if not self._applies(consumer):
-            return None
-        wall = self._wall_clock()
+    def monthly_refused(self, consumer: str) -> QuotaRefusal:
         limit = self.monthly_limit_usd(consumer)
-        if self._store().spend(self._key("nm", consumer), pacific_month_key(wall)) < limit:
-            return None
         return QuotaRefusal(
             CAUSE_CONSUMER,
-            seconds_until_pacific_month_start(wall),
+            seconds_until_pacific_month_start(self._wall_clock()),
             f"quota_exhausted: the {consumer} allowance of ${limit:g} of monthly spend "
             f"({self.fractions[consumer]:.0%} of the project's cap) is used up until the 1st "
             "(Pacific); model not called",
@@ -722,46 +759,100 @@ class ConsumerAllowances:
             limit=ALLOWANCE_MONTHLY_SPEND,
         )
 
-    def charge(
-        self, *, tenant_id: str, tier: str | None, consumer: str, tokens: int, now: float
-    ) -> QuotaCharge | QuotaRefusal:
-        """Take one call's allowances: the day's and the month's are checked, then one request
-        and the call's tokens are taken from the minute buckets, and its cost is added to the
-        month. Nothing is taken when it is refused. A production call takes nothing."""
+    def daily_refusal(self, consumer: str) -> QuotaRefusal | None:
+        """The consumer's calls sent today are at its share of the project's daily count."""
+        guard = self.daily_guard(consumer)
+        if guard is None or self._store().take(RateTake(limits=(guard,)), now=0.0).ok:
+            return None
+        return self.daily_refused(consumer)
+
+    def monthly_refusal(self, consumer: str) -> QuotaRefusal | None:
+        """The consumer's spend this month is at its share of the project's cap."""
         if not self._applies(consumer):
-            return QuotaCharge(tenant_id, tier or "", consumer)  # nothing to enforce
-        if (refusal := self.daily_refusal(consumer)) is not None:
-            return refusal
-        if (refusal := self.monthly_refusal(consumer)) is not None:
-            return refusal
-        store = self._store()
+            return None
+        guard = self._monthly(consumer, self._wall_clock())
+        if self._store().take(RateTake(limits=(guard,)), now=0.0).ok:
+            return None
+        return self.monthly_refused(consumer)
+
+    def charge(
+        self,
+        *,
+        tenant_id: str,
+        tier: str | None,
+        consumer: str,
+        tokens: int,
+        now: float,
+        limits: tuple[CounterLimit, ...] = (),
+    ) -> QuotaCharge | QuotaRefusal | LimitOver:
+        """Take one call's allowances in one step: the day's and the month's must not be
+        reached, and one request and the call's tokens are taken from the minute buckets, its
+        cost added to the month. Nothing is taken when it is refused. A production call takes
+        nothing. ``limits`` are the caller's, looked at first (:class:`LimitOver`)."""
+        take, read = self.plan_charge(
+            tenant_id=tenant_id, tier=tier, consumer=consumer, tokens=tokens, limits=limits
+        )
+        return read(self._store().take(take, now=now) if take else RateTaken())
+
+    def plan_charge(
+        self,
+        *,
+        tenant_id: str,
+        tier: str | None,
+        consumer: str,
+        tokens: int,
+        limits: tuple[CounterLimit, ...] = (),
+    ) -> ChargePlan:
+        """:meth:`charge` as the step to ask the store for (empty: nothing to ask), and how
+        to read its answer."""
+        if not self._applies(consumer):
+
+            def read_none(taken: RateTaken) -> QuotaCharge | LimitOver:
+                if taken.over is not None:
+                    return LimitOver(taken.over)
+                return QuotaCharge(tenant_id, tier or "", consumer)  # nothing to enforce
+
+            return RateTake(limits=limits), read_none
+        wall = self._wall_clock()
         fraction = self.fractions[consumer]
-        requests = self._request_bucket(consumer)
-        r_key = self._key("nr", consumer)
-        wait = store.acquire(r_key, 1, now=now, **requests)
-        if wait > 0:
-            return QuotaRefusal(
-                CAUSE_CONSUMER,
-                wait,
-                f"token_rate: the {consumer} allowance of {fraction:.0%} of the project's "
-                "requests a minute is spent; model not called",
-                limit=ALLOWANCE_REQUESTS_PER_MINUTE,
-            )
-        bucket = self._token_bucket(consumer)
         reserve = self._reserve(consumer, tokens)
-        wait = store.acquire(self._key("np", consumer), reserve, now=now, **bucket)
-        if wait > 0:
-            store.adjust(r_key, -1, now=now, **requests)  # give the request back
-            return QuotaRefusal(
-                CAUSE_CONSUMER,
-                wait,
-                f"token_rate: the {consumer} allowance of {fraction:.0%} of the project's "
-                "token rate is spent; model not called",
-                limit=ALLOWANCE_TOKENS,
+        month = pacific_month_key(wall)
+        take = RateTake(
+            limits=(*limits, self._daily(consumer, wall), self._monthly(consumer, wall)),
+            draws=(
+                BucketAmount(self._key("nr", consumer), 1, **self._request_bucket(consumer)),
+                BucketAmount(self._key("np", consumer), reserve, **self._token_bucket(consumer)),
+            ),
+            spends=(SpendAmount(self._key("nm", consumer), month, self._usd(reserve)),),
+        )
+
+        def read(taken: RateTaken) -> QuotaCharge | QuotaRefusal | LimitOver:
+            if taken.over is not None:
+                if taken.over < len(limits):
+                    return LimitOver(taken.over)
+                refused = (self.daily_refused, self.monthly_refused)[taken.over - len(limits)]
+                return refused(consumer)
+            if taken.short == 0:
+                return QuotaRefusal(
+                    CAUSE_CONSUMER,
+                    taken.wait_s,
+                    f"token_rate: the {consumer} allowance of {fraction:.0%} of the project's "
+                    "requests a minute is spent; model not called",
+                    limit=ALLOWANCE_REQUESTS_PER_MINUTE,
+                )
+            if taken.short == 1:
+                return QuotaRefusal(
+                    CAUSE_CONSUMER,
+                    taken.wait_s,
+                    f"token_rate: the {consumer} allowance of {fraction:.0%} of the project's "
+                    "token rate is spent; model not called",
+                    limit=ALLOWANCE_TOKENS,
+                )
+            return QuotaCharge(
+                tenant_id, tier or "", consumer, tokens=reserve, requests=1, month=month
             )
-        month = pacific_month_key(self._wall_clock())
-        store.add_spend(self._key("nm", consumer), month, self._usd(reserve))
-        return QuotaCharge(tenant_id, tier or "", consumer, tokens=reserve, requests=1, month=month)
+
+        return take, read
 
     def _reserve(self, consumer: str, tokens: int) -> int:
         """What a call of ``tokens`` takes from the consumer's token bucket when it is sent:
@@ -798,51 +889,79 @@ class ConsumerAllowances:
         assert self._project is not None
         return tokens * self._project.price_per_million_input_tokens_usd / 1_000_000
 
-    def refund(self, charge: QuotaCharge, *, now: float) -> None:
+    def refund_post(self, charge: QuotaCharge) -> RatePost:
         """The call was never sent: give back its tokens, its request and its cost."""
         if not self._applies(charge.consumer) or not charge.month:
-            return
-        store = self._store()
+            return RatePost()
+        post = RatePost()
         if charge.tokens:
-            store.adjust(
-                self._key("np", charge.consumer),
-                -charge.tokens,
-                now=now,
-                **self._token_bucket(charge.consumer),
-            )
-            store.add_spend(
-                self._key("nm", charge.consumer), charge.month, -self._usd(charge.tokens)
+            post += RatePost(
+                adjusts=(
+                    BucketAmount(
+                        self._key("np", charge.consumer),
+                        -charge.tokens,
+                        **self._token_bucket(charge.consumer),
+                    ),
+                ),
+                spends=(
+                    SpendAmount(
+                        self._key("nm", charge.consumer), charge.month, -self._usd(charge.tokens)
+                    ),
+                ),
             )
         if charge.requests:
-            store.adjust(
-                self._key("nr", charge.consumer),
-                -charge.requests,
-                now=now,
-                **self._request_bucket(charge.consumer),
+            post += RatePost(
+                adjusts=(
+                    BucketAmount(
+                        self._key("nr", charge.consumer),
+                        -charge.requests,
+                        **self._request_bucket(charge.consumer),
+                    ),
+                )
             )
+        return post
 
-    def reconcile(self, charge: QuotaCharge, actual_tokens: int, *, now: float) -> None:
+    def reconcile_post(self, charge: QuotaCharge, actual_tokens: int) -> RatePost:
         """Correct the tokens (and their cost) taken with the provider's usage."""
         if not self._applies(charge.consumer) or not charge.month:
-            return
+            return RatePost()
         delta = actual_tokens - charge.tokens
         if not delta:
-            return
-        store = self._store()
-        store.adjust(
-            self._key("np", charge.consumer), delta, now=now, **self._token_bucket(charge.consumer)
+            return RatePost()
+        return RatePost(
+            adjusts=(
+                BucketAmount(
+                    self._key("np", charge.consumer), delta, **self._token_bucket(charge.consumer)
+                ),
+            ),
+            spends=(SpendAmount(self._key("nm", charge.consumer), charge.month, self._usd(delta)),),
         )
-        store.add_spend(self._key("nm", charge.consumer), charge.month, self._usd(delta))
 
-    def count_sent(self, charge: QuotaCharge) -> tuple[QuotaCrossing, ...]:
+    def sent_post(self, charge: QuotaCharge) -> RatePost:
         """Count the consumer's call that was actually sent against its day. Once per check."""
         if not self._applies(charge.consumer) or not charge.month or charge.counted:
-            return ()
+            return RatePost()
         charge.counted = True
-        self._store().count_request(
-            self._key("nd", charge.consumer), pacific_day_key(self._wall_clock())
+        return RatePost(
+            counts=((self._key("nd", charge.consumer), pacific_day_key(self._wall_clock())),)
         )
+
+    def sent_crossings(self, charge: QuotaCharge, count: int) -> tuple[QuotaCrossing, ...]:
         return ()
+
+    def refund(self, charge: QuotaCharge, *, now: float) -> None:
+        _post(self._store, self.refund_post(charge), now)
+
+    def reconcile(self, charge: QuotaCharge, actual_tokens: int, *, now: float) -> None:
+        _post(self._store, self.reconcile_post(charge, actual_tokens), now)
+
+    def count_sent(self, charge: QuotaCharge) -> tuple[QuotaCrossing, ...]:
+        _post(self._store, self.sent_post(charge), 0.0)
+        return ()
+
+
+def _post(store: Callable[[], TokenRateStore], post: RatePost, now: float) -> RatePosted:
+    return store().post(post, now=now) if post else RatePosted()
 
 
 class QuotaLimiter:
@@ -874,8 +993,12 @@ class QuotaLimiter:
 
     # keys
 
+    def store(self) -> TokenRateStore:
+        """The store the shares are kept in (the project's limiter's, when it has one)."""
+        return self._store()
+
     def _key(self, kind: str, name: str) -> str:
-        return f"tq:{kind}:{self.project_id}:{name}"
+        return f"{SHARE_PREFIX}{kind}:{self.project_id}:{name}"
 
     def _tenant_buckets(self, quota: TierQuota) -> tuple[dict, dict]:
         burst = self.config.burst_capacity_s
@@ -892,98 +1015,160 @@ class QuotaLimiter:
 
     # entry
 
-    def daily_refusal(self, tenant_id: str, tier: str | None) -> QuotaRefusal | None:
-        """The tenant's daily share is used up (a production tenant's calls sent today)."""
+    def daily_guard(self, tenant_id: str, tier: str | None) -> CounterLimit:
+        """The tenant's day, as a step asks for it."""
         quota = self.config.limits_for(tenant_id, tier)
-        wall = self._wall_clock()
-        used = self._store().requests(self._key("d", tenant_id), pacific_day_key(wall))
-        if used < quota.requests_per_day:
-            return None
+        return CounterLimit(
+            "requests",
+            self._key("d", tenant_id),
+            pacific_day_key(self._wall_clock()),
+            quota.requests_per_day,
+        )
+
+    def daily_refused(self, tenant_id: str, tier: str | None) -> QuotaRefusal:
+        quota = self.config.limits_for(tenant_id, tier)
         return QuotaRefusal(
             CAUSE_TENANT_DAILY,
-            seconds_until_pacific_midnight(wall),
+            seconds_until_pacific_midnight(self._wall_clock()),
             f"quota_exhausted: the tenant's share of {quota.requests_per_day} requests a day "
             "is used up until midnight Pacific; model not called",
         )
 
+    def daily_refusal(self, tenant_id: str, tier: str | None) -> QuotaRefusal | None:
+        """The tenant's daily share is used up (a production tenant's calls sent today)."""
+        guard = self.daily_guard(tenant_id, tier)
+        if self._store().take(RateTake(limits=(guard,)), now=0.0).ok:
+            return None
+        return self.daily_refused(tenant_id, tier)
+
     def charge(
-        self, *, tenant_id: str, tier: str | None, consumer: str, tokens: int, now: float
-    ) -> QuotaCharge | QuotaRefusal:
-        """Take one check's share: from the tenant's token and check buckets (production), or
-        the consumer's allowances (non-production, :class:`ConsumerAllowances`). Nothing is
-        taken when it is refused."""
-        store = self._store()
+        self,
+        *,
+        tenant_id: str,
+        tier: str | None,
+        consumer: str,
+        tokens: int,
+        now: float,
+        limits: tuple[CounterLimit, ...] = (),
+    ) -> QuotaCharge | QuotaRefusal | LimitOver:
+        """Take one check's share in one step: from the tenant's token and check buckets
+        (production), or the consumer's allowances (non-production,
+        :class:`ConsumerAllowances`). Nothing is taken when it is refused. ``limits`` are the
+        caller's, looked at first (:class:`LimitOver`)."""
+        take, read = self.plan_charge(
+            tenant_id=tenant_id, tier=tier, consumer=consumer, tokens=tokens, limits=limits
+        )
+        return read(self._store().take(take, now=now) if take else RateTaken())
+
+    def plan_charge(
+        self,
+        *,
+        tenant_id: str,
+        tier: str | None,
+        consumer: str,
+        tokens: int,
+        limits: tuple[CounterLimit, ...] = (),
+    ) -> ChargePlan:
+        """:meth:`charge` as the step to ask the store for, and how to read its answer."""
         tier_name = tier or self.config.default_tier
         if consumer != USAGE_PRODUCTION:
-            return self.allowances.charge(
-                tenant_id=tenant_id, tier=tier_name, consumer=consumer, tokens=tokens, now=now
+            return self.allowances.plan_charge(
+                tenant_id=tenant_id, tier=tier_name, consumer=consumer, tokens=tokens, limits=limits
             )
         quota = self.config.limits_for(tenant_id, tier)
-        if (refusal := self.daily_refusal(tenant_id, tier)) is not None:
-            return refusal
         tokens_bucket, checks_bucket = self._tenant_buckets(quota)
         reserve = max(1, min(tokens, int(tokens_bucket["capacity"])))
-        t_key, c_key = self._key("t", tenant_id), self._key("c", tenant_id)
-        wait = store.acquire(t_key, reserve, now=now, **tokens_bucket)
-        if wait > 0:
-            return QuotaRefusal(
-                CAUSE_TENANT_TOKENS,
-                wait,
-                f"token_rate: the tenant's share of {quota.tokens_per_minute} tokens a minute is "
-                "spent; model not called",
-            )
-        wait = store.acquire(c_key, 1, now=now, **checks_bucket)
-        if wait > 0:
-            store.adjust(t_key, -reserve, now=now, **tokens_bucket)  # give the tokens back
-            return QuotaRefusal(
-                CAUSE_TENANT_CHECKS,
-                wait,
-                f"token_rate: the tenant's share of {quota.checks_per_minute} checks a minute is "
-                "spent; model not called",
-            )
-        return QuotaCharge(tenant_id, tier_name, USAGE_PRODUCTION, reserve, 1, quota)
+        take = RateTake(
+            limits=(*limits, self.daily_guard(tenant_id, tier)),
+            draws=(
+                BucketAmount(self._key("t", tenant_id), reserve, **tokens_bucket),
+                BucketAmount(self._key("c", tenant_id), 1, **checks_bucket),
+            ),
+        )
 
-    def refund(self, charge: QuotaCharge, *, now: float) -> None:
+        def read(taken: RateTaken) -> QuotaCharge | QuotaRefusal | LimitOver:
+            if taken.over is not None:
+                if taken.over < len(limits):
+                    return LimitOver(taken.over)
+                return self.daily_refused(tenant_id, tier)
+            if taken.short == 0:
+                return QuotaRefusal(
+                    CAUSE_TENANT_TOKENS,
+                    taken.wait_s,
+                    f"token_rate: the tenant's share of {quota.tokens_per_minute} tokens a "
+                    "minute is spent; model not called",
+                )
+            if taken.short == 1:
+                return QuotaRefusal(
+                    CAUSE_TENANT_CHECKS,
+                    taken.wait_s,
+                    f"token_rate: the tenant's share of {quota.checks_per_minute} checks a "
+                    "minute is spent; model not called",
+                )
+            return QuotaCharge(tenant_id, tier_name, USAGE_PRODUCTION, reserve, 1, quota)
+
+        return take, read
+
+    def refund_post(self, charge: QuotaCharge) -> RatePost:
         """The call was never sent: give back what the check took."""
         if charge.consumer != USAGE_PRODUCTION:
-            self.allowances.refund(charge, now=now)
-            return
-        self._adjust(charge, -charge.tokens, -charge.checks, now)
+            return self.allowances.refund_post(charge)
+        return self._moves(charge, -charge.tokens, -charge.checks)
 
-    def reconcile(self, charge: QuotaCharge, actual_tokens: int, *, now: float) -> None:
+    def reconcile_post(self, charge: QuotaCharge, actual_tokens: int) -> RatePost:
         """Correct the tokens taken with the provider's usage."""
         if charge.consumer != USAGE_PRODUCTION:
-            self.allowances.reconcile(charge, actual_tokens, now=now)
-        elif actual_tokens != charge.tokens:
-            self._adjust(charge, actual_tokens - charge.tokens, 0, now)
+            return self.allowances.reconcile_post(charge, actual_tokens)
+        return self._moves(charge, actual_tokens - charge.tokens, 0)
 
-    def _adjust(self, charge: QuotaCharge, token_delta: int, check_delta: int, now: float) -> None:
-        store = self._store()
+    def _moves(self, charge: QuotaCharge, token_delta: int, check_delta: int) -> RatePost:
         if charge.quota is None:
-            return
+            return RatePost()
         tokens_bucket, checks_bucket = self._tenant_buckets(charge.quota)
+        moves = []
         if token_delta:
-            store.adjust(self._key("t", charge.tenant_id), token_delta, now=now, **tokens_bucket)
+            moves.append(
+                BucketAmount(self._key("t", charge.tenant_id), token_delta, **tokens_bucket)
+            )
         if check_delta:
-            store.adjust(self._key("c", charge.tenant_id), check_delta, now=now, **checks_bucket)
+            moves.append(
+                BucketAmount(self._key("c", charge.tenant_id), check_delta, **checks_bucket)
+            )
+        return RatePost(adjusts=tuple(moves))
 
-    def count_sent(self, charge: QuotaCharge) -> tuple[QuotaCrossing, ...]:
+    def sent_post(self, charge: QuotaCharge) -> RatePost:
         """Count the tenant's call that was actually sent against its daily share. Once per
-        check; the 80% and 100% crossings it caused."""
+        check."""
         if charge.consumer != USAGE_PRODUCTION:
-            return self.allowances.count_sent(charge)
+            return self.allowances.sent_post(charge)
         if charge.quota is None or charge.counted:
-            return ()
+            return RatePost()
         charge.counted = True
-        count = self._store().count_request(
-            self._key("d", charge.tenant_id), pacific_day_key(self._wall_clock())
+        return RatePost(
+            counts=((self._key("d", charge.tenant_id), pacific_day_key(self._wall_clock())),)
         )
+
+    def sent_crossings(self, charge: QuotaCharge, count: int) -> tuple[QuotaCrossing, ...]:
+        """The 80% and 100% crossings the call counted by :meth:`sent_post` caused."""
+        if charge.consumer != USAGE_PRODUCTION or charge.quota is None:
+            return ()
         limit = charge.quota.requests_per_day
         return tuple(
             QuotaCrossing(charge.tenant_id, threshold, count, limit)
             for threshold in ALERT_THRESHOLDS
             if count - 1 < threshold * limit <= count
         )
+
+    def refund(self, charge: QuotaCharge, *, now: float) -> None:
+        _post(self._store, self.refund_post(charge), now)
+
+    def reconcile(self, charge: QuotaCharge, actual_tokens: int, *, now: float) -> None:
+        _post(self._store, self.reconcile_post(charge, actual_tokens), now)
+
+    def count_sent(self, charge: QuotaCharge) -> tuple[QuotaCrossing, ...]:
+        """:meth:`sent_post`, written, with its crossings."""
+        posted = _post(self._store, self.sent_post(charge), 0.0)
+        return self.sent_crossings(charge, posted.counts[0]) if posted.counts else ()
 
     # reading
 

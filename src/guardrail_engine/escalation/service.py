@@ -35,6 +35,7 @@ decision, finishes the label and returns 200. Anyone else gets 409.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from guardrail_engine.admin.service import DecisionError, DraftError, DraftInval
 from guardrail_engine.authz.authorizer import AuthzDecision
 from guardrail_engine.authz.model import Principal, Role, role_satisfies
 from guardrail_engine.escalation.model import (
+    DECISION_ALLOW,
     DECISIONS,
     DEFAULT_LIST_LIMIT,
     LABEL_CONTENT,
@@ -65,6 +67,7 @@ from guardrail_engine.escalation.model import (
     ItemPage,
     OperatorResolutionError,
     Resolution,
+    RunReportFailedError,
     SelfResolutionError,
     decode_cursor,
     encode_cursor,
@@ -73,6 +76,11 @@ from guardrail_engine.escalation.store import ScopedEscalationStores
 from guardrail_engine.policy.json_document import parse_json_text
 from guardrail_engine.policy.schema import GUARD_POINTS
 from guardrail_engine.tenant_scope import TenantScope
+
+logger = logging.getLogger(__name__)
+
+RunReport = Callable[..., Awaitable[object]]
+"""``async (tenant_id, item_id, *, approved)``: raises if the decision couldn't be recorded."""
 
 LIST_ESCALATIONS = ("GET", "/v1/tenants/{tid}/guardrails/escalations")
 GET_ESCALATION = ("GET", "/v1/tenants/{tid}/guardrails/escalations/{id}")
@@ -101,6 +109,9 @@ class LabelInfo:
 class ResolveResult:
     item: EscalationItem
     label: LabelInfo | None
+    run_report_failed: bool = False
+    """The decision is recorded, but the run that holds the payment couldn't be told (M6-04):
+    it stays counted there. Sending the same resolution again tells it."""
 
 
 def item_view(
@@ -109,6 +120,7 @@ def item_view(
     """An item as the API shows it. Never a probability (the item holds none)."""
     body: dict[str, Any] = {
         "id": item.id,
+        "agent_id": item.agent_id,
         "request_id": item.request_id,
         "guard_point": item.guard_point,
         "created_at": item.created_at.isoformat(),
@@ -146,6 +158,9 @@ def _parse_time(value: str | None, name: str) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+LabelProfile = Callable[[TenantScope, EscalationItem], Awaitable[str | None]]
+
+
 class EscalationService:
     def __init__(
         self,
@@ -155,7 +170,15 @@ class EscalationService:
         needs_deidentification: NeedsDeidentification = _never,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         require_issuer: bool = False,
+        run_report: RunReport | None = None,
+        label_profile: LabelProfile | None = None,
     ) -> None:
+        """``label_profile``: the agent profile whose golden sets take an item's label
+        (M8-06); without it every label is the tenant's. ``run_report``: told each decision, so
+        that a payment held for a person is counted in its run or freed (M6-04,
+        :meth:`~guardrail_engine.guard.run_ledger.RunLedger.resolve`)."""
+        self._label_profile = label_profile
+        self._run_report = run_report
         self._store = store
         self._golden = golden
         self._needs_deid = needs_deidentification
@@ -240,10 +263,14 @@ class EscalationService:
         label_text = await self._label_text(scope, item, promote, deidentified)
         now = self._clock()
         if item.resolved:
-            retry = (
-                item.resolved_by == actor and item.decision == verdict and item.label_set_id is None
-            )
-            if not retry:
+            if not (item.resolved_by == actor and item.decision == verdict):
+                raise AlreadyResolvedError()
+            # The same resolution sent again: its run is told again (telling it twice counts
+            # once), so that a report that failed can still be made.
+            reported = await self._report(scope.tenant_id, item)
+            if item.label_set_id is not None:
+                if not reported:
+                    raise RunReportFailedError()
                 raise AlreadyResolvedError()
         else:
             item = await store.resolve(
@@ -252,6 +279,7 @@ class EscalationService:
                 Resolution(verdict, reason, actor, now),
                 self._event(scope, decision, principal, item, "resolved", now, verdict, reason),
             )
+            reported = await self._report(scope.tenant_id, item)
         info, mode = await self._golden.add_escalation_label(
             decision,
             principal,
@@ -261,6 +289,8 @@ class EscalationService:
             label=verdict,
             content=label_text,
             content_sha256=item.content_sha256,
+            # a failure here leaves the decision made and the label to be asked for again
+            profile=None if self._label_profile is None else await self._label_profile(scope, item),
         )
         item = await store.attach_label(
             scope.tenant_id,
@@ -271,7 +301,19 @@ class EscalationService:
                 scope, decision, principal, item, "label_created", now, verdict, None, info, mode
             ),
         )
-        return ResolveResult(item, _label_info(info, mode))
+        return ResolveResult(item, _label_info(info, mode), run_report_failed=not reported)
+
+    async def _report(self, tenant_id: str, item: EscalationItem) -> bool:
+        """Tell the item's run what was decided. False if that failed: the payment then stays
+        reserved, and counted. **A decision is never refused or undone for it.**"""
+        if self._run_report is None or item.guard_point != "tool_call":
+            return True
+        try:
+            await self._run_report(tenant_id, item.id, approved=item.decision == DECISION_ALLOW)
+        except Exception as exc:
+            logger.error("a decision wasn't told to its run (%s)", type(exc).__name__)
+            return False
+        return True
 
     async def _label_text(
         self, scope: TenantScope, item: EscalationItem, promote: bool, deidentified: str | None

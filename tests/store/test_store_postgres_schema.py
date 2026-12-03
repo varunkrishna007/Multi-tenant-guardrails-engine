@@ -216,6 +216,18 @@ def test_schema_is_a_plain_sql_file_shipped_inside_the_package():
         "054_decision_record_keys.sql",
         "055_escalation_candidate_rules.sql",
         "056_provider_degraded_actions.sql",
+        "057_tool_money_map.sql",
+        "058_agent_identity.sql",
+        "059_agent_registry.sql",
+        "062_agent_onboarding.sql",
+        "064_agent_runs.sql",
+        "066_agent_enabled_rule.sql",
+        "067_agent_runs_end_with_cut_off.sql",
+        "068_decision_record_agent_profile.sql",
+        "069_agent_profile_loosening.sql",
+        "070_golden_set_profile.sql",
+        "071_known_payees.sql",
+        "074_end_users.sql",
     )
     tenant_rule = migration_sql(MIGRATIONS[1])
     assert "CHECK (tenant_id ~ '^t_[0-9a-z]{1,32}$') NOT VALID" in tenant_rule

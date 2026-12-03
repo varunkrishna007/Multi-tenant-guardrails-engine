@@ -88,6 +88,9 @@ class EscalationNotice:
     candidate_rules: tuple[str, ...] = ()
     """M7-08: for a provider refusal, the escalate-only rule keys the content might have been
     about (nothing fired). Keys only."""
+    agent_id: str | None = None
+    """M8-04: the agent whose check it was, or None. A row queued before this field decodes
+    without it."""
 
 
 def encode_escalation(notice: EscalationNotice) -> str:

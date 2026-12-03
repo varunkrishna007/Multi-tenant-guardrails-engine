@@ -299,6 +299,7 @@ async def test_secrets_from_the_environment_never_reach_an_event(tmp_path, monke
         "previous_bundle_hash",
         "activate",
         "diff",
+        "loosening",
         "at",
         "test_overrides",
     }

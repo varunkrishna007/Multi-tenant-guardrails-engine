@@ -279,6 +279,7 @@ async def test_the_content_tables_still_refuse_a_delete_unless_the_tenant_is_ter
         "escalation_audit",
         "tenant_approval_audit",
         "tenant_approvals",
+        "tenant_known_payee_audit",
         "policy_bundle_versions",
         "tenant_directory_audit",
         "offboarding_receipts",

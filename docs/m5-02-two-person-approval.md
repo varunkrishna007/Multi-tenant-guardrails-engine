@@ -18,16 +18,23 @@ function.
 | Promote a **shadow** candidate to enforce | **needs an approval of the candidate** | one person |
 | Promote an **enforce** candidate whose publish consumed an approval | one person; admins are notified | one person |
 | Promote an **enforce** candidate published with no approval (the tenant needed none then) | **needs an approval of the candidate** | one person |
-| Raise `rollout_percent` of an enforce candidate | one person; **admins are notified** | one person |
+| Raise `rollout_percent` of an enforce candidate whose publish consumed an approval | one person; **admins are notified** | one person |
+| Raise `rollout_percent` of an enforce candidate published with no approval (the tenant needed none then) (M8-06) | **needs an approval of the candidate** (`promote`) | one person |
 | Raise `rollout_percent` of a shadow candidate | one person (it never acts) | one person |
 | Lower `rollout_percent`, abandon | one person | one person |
-| Rollback | one person; **admins are notified** | one person |
+| Rollback that gives an agent a [loosening](m8-06-agent-profiles.md#a-rollback-that-gives-a-loosening) it doesn't have in the active version (M8-06) | **needs an approval of the rollback** | one person |
+| Any other rollback | one person; **admins are notified** | one person |
 
 The standard-tier opt-in behaves exactly as the regulated tier does. A candidate that was
 published in enforce *under an approval* was approved when it was published, so promoting it is
 the "raise the share of an already approved version" case. One that was published with none (the
 tenant was standard then and has become regulated, or opted in, since) is not: its promotion
-needs a `promote` approval, as a shadow candidate's does.
+needs a `promote` approval, as a shadow candidate's does. **So does a larger share for it** (M8-06):
+otherwise one person could take it to every conversation, the way a promotion would. The
+approval is the same `promote` approval of the candidate, and the raise **spends it**: the
+promotion that may follow, and each later raise, take an approval of their own. A refused raise
+is 409 `approval_required`, and its message says what to ask for. Lowering the share and
+abandoning take one person.
 
 ## An approval
 
@@ -39,6 +46,12 @@ A request is made by one `guardrail_admin` and approved by a different one.
   draft hash the candidate was published from. It doesn't depend on the current draft, so the
   draft can move on while a candidate waits. A candidate that didn't come from a draft (a platform
   re-pin) has nothing to approve; the tenant can't promote it as an enforce.
+* A `promote` approval is also what a larger share for an enforce candidate published without an
+  approval uses (the body of `PATCH …/candidate` takes `approval_id`, as a promotion's does). It
+  is stale on the same terms, and spent by whichever uses it first.
+* **`rollback` approval** (`{"action": "rollback", "version": <n>}`, M8-06), only for [a rollback
+  that gives an agent a loosening](m8-06-agent-profiles.md#a-rollback-that-gives-a-loosening),
+  tied to the target's **version** and bundle hash (its `draft_hash` member holds that hash).
 * **Any draft edit cancels the open `publish` approvals** of the tenant for another draft
   (`close_reason` `draft edited`), through the draft service's one write path, so a template
   copy, a rule patch and an accepted threshold all count. The cancellation is housekeeping and
@@ -48,8 +61,12 @@ A request is made by one `guardrail_admin` and approved by a different one.
 * **72 hours** (`APPROVAL_TTL`) from the approval, by the services' injected clock. A request that
   nobody approves lapses 72 hours after it was made. An approval found expired when it is
   approved or used is marked `expired` (with a class A event, "expiry at use") and refused.
-* **Single use.** It is consumed by the lifecycle store, in the transaction of the publish or
-  promotion that uses it, after the tenant's lifecycle advisory lock is taken. The check and the
+* **Agents with a loosening** (M8-06). Where there is a registrar, the approval also holds the
+  caller setting and keys of each agent the version [gives a
+  loosening](m8-06-agent-profiles.md#6-who-approves-a-loosening-and-who-holds-its-agents-keys),
+  and a change to any of them makes it stale.
+* **Single use.** It is consumed by the lifecycle store, in the transaction of the publish,
+  promotion or rollback that uses it, after the tenant's lifecycle advisory lock is taken. The check and the
   `approved -> consumed` update happen on the locked row, so two publishes can't both use it, and
   a publish that fails afterwards rolls the spending back.
 
@@ -65,8 +82,8 @@ auditor gets 403 `missing_role`). The service then refuses, in this order:
 | the requester (same `issuer#subject`) | 403 `self_approval` | the actor on the request |
 
 R2's two people are two humans end to end. A service account may not *request* an approval
-(403 `service_account_request`), and whoever publishes or promotes with an approval must be a human
-(403 `service_account_publish`) who is not the approver (403 `approver_publish`). The requester
+(403 `service_account_request`), and whoever publishes, promotes or rolls back with an approval must
+be a human (403 `service_account_publish`) who is not the approver (403 `approver_publish`). The requester
 may be the publisher.
 
 **Service accounts.** Principals carry `Principal.service_account`. Each OIDC issuer says how its
@@ -86,31 +103,32 @@ subject from two issuers is two actors, so it is not a self-approval.
 | Route | Role | Notes |
 | --- | --- | --- |
 | `GET /v1/tenants/{tid}/guardrails/draft/approvals` | `viewer` | newest request first; optional `status`, `limit` (1 to 100, default 50), `cursor`; `{items, next_cursor}` |
-| `POST /v1/tenants/{tid}/guardrails/draft/approvals` | `guardrail_admin` | body optional: `{"action": "publish" \| "promote"}`; `If-Match` required for `publish`; 201 with the approval |
+| `POST /v1/tenants/{tid}/guardrails/draft/approvals` | `guardrail_admin` | body optional: `{"action": "publish" \| "promote" \| "rollback"}`, with `version` for a rollback; `If-Match` required for `publish`; 201 with the approval |
 | `POST /v1/tenants/{tid}/guardrails/draft/approvals/{id}/approve` | `guardrail_admin` | 200 with the approval |
 | `POST .../draft/publish` | `guardrail_admin` | body takes `approval_id` |
 | `POST .../candidate/promote` | `guardrail_admin` | optional body `{"approval_id"}` |
+| `POST .../versions/{v}/rollback` | `guardrail_admin` | optional body `{"approval_id"}` |
 
 The approval is `{id, action, draft_hash, version, status, requested_by, requested_at,
-expires_at, approved_by, approved_at}`; `status` is `pending`, `approved`, `consumed`,
-`cancelled` or `expired`. There's no cancel route; the trail is in the class A table.
+expires_at, approved_by, approved_at}`, and `loosened_agents` (`[{agent_id, caller, keys}]`) when
+it names any; `status` is `pending`, `approved`, `consumed`, `cancelled` or `expired`. There's no cancel route; the trail is in the class A table.
 
 Refusals, with their HTTP status and code:
 
 | Situation | Status, code |
 | --- | --- |
-| enforcing with no `approval_id` (or no approval service) | 409 `approval_required` |
+| enforcing, or a rollback that needs one, with no `approval_id` (or no approval service) | 409 `approval_required` |
 | no such approval for this tenant | 404 `approval_not_found` |
 | not approved yet | 409 `approval_pending` |
 | expired | 409 `approval_expired` |
 | cancelled by a draft edit | 409 `approval_cancelled` |
-| for another draft, candidate or action | 409 `approval_stale` |
+| for another draft, candidate, version or action, or an agent it names has changed | 409 `approval_stale` |
 | already used | 409 `approval_used` |
 | approving what isn't pending | 409 `approval_not_pending` |
-| asking for one the tenant doesn't need | 409 `approval_not_required` |
+| asking for one the tenant doesn't need, or for a rollback that needs none | 409 `approval_not_required` |
 | a service account asks for one | 403 `service_account_request` |
-| a service account publishes or promotes with one | 403 `service_account_publish` |
-| the approver publishes or promotes with it | 403 `approver_publish` |
+| a service account publishes, promotes or rolls back with one | 403 `service_account_publish` |
+| the approver publishes, promotes or rolls back with it | 403 `approver_publish` |
 | a bad `limit` or `status` on the list | 400 `invalid_query` |
 | a cursor the API didn't issue | 400 `invalid_cursor` |
 
@@ -136,8 +154,9 @@ Refusals, with their HTTP status and code:
 
 ## Notifications
 
-On a tenant that needs approval, a rollback, a larger share for an enforce candidate and the
-promotion of an approved enforce candidate need no approver, but they tell the tenant's admins:
+On a tenant that needs approval, a rollback that took no approval, a larger share for an
+approved enforce candidate and the promotion of an approved enforce candidate need no approver,
+but they tell the tenant's admins:
 
 1. the lifecycle's own class A event (`rollback`, `set_percent`, `promote`) records the actor;
 2. an alert on the existing alert sink, kind `approved_version_change`, severity `warning`,
@@ -161,8 +180,8 @@ and M4-05), as for the bad-publish alert.
 * **The cancellation on edit is not atomic with the draft write** (it runs right after). The
   check at use makes that safe.
 * **Draft-hash approvals don't cover the mode or share.** An approval is for enforcing the draft;
-  the publisher chooses `rollout_percent` (and a candidate's later share changes need no approver,
-  as R2 says).
+  the publisher chooses `rollout_percent` (and the later share changes of a candidate published
+  under an approval need no approver, as R2 says).
 * **A promotion approval isn't cancelled when its candidate is abandoned**; it is refused as
   stale if the candidate changed, and expires in 72 hours.
 * **Platform actions** (floor re-pin promotion, M2-09) have their own two-operator rule and don't

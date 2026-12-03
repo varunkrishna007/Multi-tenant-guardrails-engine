@@ -103,6 +103,9 @@ question:** should the SDK pass an optional `triggered_by`?
 
 ### The golden label (R3)
 
+Where the check was judged by an agent profile with rules at that guard point, the label's set
+[is the profile's](m8-06-agent-profiles.md#a-resolved-escalations-label).
+
 R3: "the label always goes to the golden set. The content goes with it only if class C is on, or a
 reviewer explicitly promotes the item. For healthcare tenants a promoted item must be
 de-identified first."

@@ -118,6 +118,16 @@ def size_limit_hit() -> DeterministicHit:
     )
 
 
+def agent_refusal_hit(rule: str) -> DeterministicHit:
+    """M8-06: no profile may judge this check (``agent__missing``, ``agent__unlisted``)."""
+    return DeterministicHit(
+        rule=rule,
+        kind=DeterministicKind.AGENT_PROFILE,
+        action=DeterministicAction.BLOCK,
+        layer="tenant",
+    )
+
+
 def check_tool_allowlist(checks: GuardPointChecks, tool: str | None) -> DeterministicHit | None:
     """The allow-list's hit when ``tool`` isn't allowed (or isn't named), else None."""
     if checks.tool_allowlist is None or (tool is not None and tool in checks.tool_allowlist):

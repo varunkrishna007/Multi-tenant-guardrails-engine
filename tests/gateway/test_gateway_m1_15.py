@@ -97,60 +97,88 @@ def elapsed(vt: VirtualTime) -> float:
 
 
 class TestQueueAllowance:
-    """R6.3, M1-15: "a check may wait in admission up to its guard point's allowance. The
-    predicted-wait check uses the same figure." Defaults: 100 ms on output, 300 ms on input,
-    400 ms on tool_result."""
+    """R6.3, M1-15: "a check may wait in admission up to its guard point's allowance." The
+    allowance is spent by waiting: a predicted wait longer than it refuses nothing (M3-09).
+    The default is 400 ms on every guard point."""
 
-    async def test_a_prediction_over_the_allowance_fails_fast_even_when_the_budget_fits(self):
-        # One slot, held by a hanging call. A 250 ms expected call predicts 250 ms of wait:
-        # 250 + 250 fits the 1,128 ms budget, but 250 > the 100 ms output allowance.
+    @pytest.mark.parametrize(("holds_s", "served"), [(0.06, True), (5.0, False)])
+    async def test_a_prediction_over_the_allowance_waits_instead_of_failing(self, holds_s, served):
+        # One slot. A 250 ms expected call predicts 250 ms of wait, over a 100 ms allowance.
+        # The check queues: if the slot frees inside the allowance (the holder takes 60 ms,
+        # not the 250 predicted) it is served; if it doesn't, it is refused at 100 ms.
         vt = VirtualTime()
-        model = ScriptedModel(vt, (5.0, None))
+        model = ScriptedModel(vt, (holds_s, None))
         gateway = gateway_on(
             vt,
             model,
-            GatewayConfig(max_in_flight_per_key=1, expected_latency_s=0.25, **ONE_ATTEMPT),
+            GatewayConfig(
+                max_in_flight_per_key=1,
+                expected_latency_s=0.25,
+                queue_waits_s={"output": 0.1},
+                **ONE_ATTEMPT,
+            ),
         )
         holder = asyncio.ensure_future(timed(gateway))
         await asyncio.sleep(0)
-        refused = await timed(gateway)
-        result = admission_failure(refused.result, REASON_ADMISSION_WAIT)
-        assert "predicted queue wait 250 ms exceeds the remaining queue allowance 100 ms" in (
-            result.message
-        )
-        assert elapsed(vt) == 0  # failed fast
-        assert refused.timing.provider_calls == 0
-        assert refused.timing.queue_wait_ms == 0
-        failed((await holder).result, FailureKind.TIMEOUT)
-        assert model.inputs == [INPUT]  # the refused check sent nothing
+        second = await timed(gateway)
+        if served:
+            assert isinstance(second.result, Answered)
+            assert second.timing.queue_wait_ms == pytest.approx(60)
+        else:
+            result = admission_failure(second.result, REASON_ADMISSION_WAIT)
+            assert "queue allowance ran out while queued" in result.message
+            assert second.timing.queue_wait_ms == pytest.approx(100)
+            assert second.timing.provider_calls == 0
+            assert model.inputs == [INPUT]  # the refused check sent nothing
+        await holder
 
-    @pytest.mark.parametrize(
-        ("guard_point", "allowance", "queued"),
-        [("output", 0.1, False), ("plan", 0.1, False), ("tool_call", 0.1, False),
-         ("input", 0.3, True), ("tool_result", 0.4, True)],
-    )  # fmt: skip
-    async def test_the_allowance_is_the_guard_points(self, guard_point, allowance, queued):
-        # A 250 ms wait fits input's 300 ms and tool_result's 400 ms, not the 100 ms of the
-        # critical path. Where it fits, the check queues and is served when the slot frees.
+    @pytest.mark.parametrize("guard_point", ["input", "plan", "tool_call", "tool_result", "output"])
+    async def test_every_guard_point_may_wait_400ms_by_default(self, guard_point):
+        # The slot frees after 350 ms: inside every guard point's default allowance.
         vt = VirtualTime()
-        model = ScriptedModel(vt, (0.25, None), latency_s=0.1)
+        model = ScriptedModel(vt, (0.35, None), latency_s=0.1)
         config = GatewayConfig(max_in_flight_per_key=1, expected_latency_s=0.25, **ONE_ATTEMPT)
         gateway = gateway_on(vt, model, config)
         holder = asyncio.ensure_future(timed(gateway, guard_point="input"))
         await asyncio.sleep(0)
         second = await timed(gateway, guard_point=guard_point)
         assert isinstance((await holder).result, Answered)
-        assert config.queue_wait_for(guard_point) == allowance
-        if queued:
+        assert config.queue_wait_for(guard_point) == 0.4
+        assert isinstance(second.result, Answered)
+        assert second.timing.queue_wait_ms == pytest.approx(350)
+
+    @pytest.mark.parametrize(
+        ("guard_point", "allowance", "served"),
+        [("output", 0.1, False), ("plan", 0.2, False), ("input", 0.3, True),
+         ("tool_result", 0.4, True)],
+    )  # fmt: skip
+    async def test_the_allowance_is_the_guard_points(self, guard_point, allowance, served):
+        # Each guard point waits its own configured allowance, and no other: a slot that
+        # frees after 250 ms serves the ones allowed that long.
+        vt = VirtualTime()
+        model = ScriptedModel(vt, (0.25, None), latency_s=0.1)
+        config = GatewayConfig(
+            max_in_flight_per_key=1,
+            expected_latency_s=0.25,
+            queue_waits_s={"output": 0.1, "plan": 0.2, "input": 0.3, "tool_result": 0.4},
+            **ONE_ATTEMPT,
+        )
+        gateway = gateway_on(vt, model, config)
+        holder = asyncio.ensure_future(timed(gateway, guard_point="input"))
+        await asyncio.sleep(0)
+        second = await timed(gateway, guard_point=guard_point)
+        assert isinstance((await holder).result, Answered)
+        if served:
             assert isinstance(second.result, Answered)
             assert second.timing.queue_wait_ms == pytest.approx(250)
         else:
             admission_failure(second.result, REASON_ADMISSION_WAIT)
+            assert second.timing.queue_wait_ms == pytest.approx(allowance * 1000)
             assert second.timing.provider_calls == 0
 
     async def test_a_waiter_leaves_the_queue_when_its_allowance_runs_out(self):
         # A 50 ms expected call predicts 50 ms of wait and queues, but the holder hangs. At
-        # 100 ms (the output allowance; the 1,128 ms budget is far off) it leaves the queue
+        # 400 ms (the default allowance; the 3 s budget is far off) it leaves the queue
         # with no provider call.
         vt = VirtualTime()
         model = ScriptedModel(vt, (5.0, None))
@@ -164,8 +192,8 @@ class TestQueueAllowance:
         waiter = await timed(gateway)
         result = admission_failure(waiter.result, REASON_ADMISSION_WAIT)
         assert "queue allowance ran out while queued" in result.message
-        assert elapsed(vt) == pytest.approx(0.1)
-        assert waiter.timing.queue_wait_ms == pytest.approx(100)
+        assert elapsed(vt) == pytest.approx(0.4)
+        assert waiter.timing.queue_wait_ms == pytest.approx(400)
         assert waiter.timing.provider_calls == 0
         assert gateway.queued() == 0
         failed((await holder).result, FailureKind.TIMEOUT)
@@ -174,10 +202,10 @@ class TestQueueAllowance:
     async def test_the_allowance_is_shared_by_the_first_attempt_and_the_retry(self):
         # One slot, a 50 ms expected call, 100 ms of allowance. b queues behind a for 60 ms,
         # then its own call fails (unavailable) at 70 ms. Meanwhile c has queued and takes
-        # the slot (it hangs). b's retry predicts 50 ms of wait, more than the 40 ms of
-        # allowance b has left, so it is refused at once and b keeps its first result.
-        # With 200 ms of allowance the same retry queues until its allowance runs out.
-        for allowance, b_ends_at in [(0.1, 0.07), (0.2, 0.07 + (0.2 - 0.06))]:
+        # the slot (it hangs). b's retry queues with the 40 ms of allowance b has left, is
+        # refused when that runs out, and b keeps its first result. With 200 ms of allowance
+        # the same retry has 140 ms left.
+        for allowance, b_ends_at in [(0.1, 0.07 + (0.1 - 0.06)), (0.2, 0.07 + (0.2 - 0.06))]:
             vt = VirtualTime()
             model = ScriptedModel(
                 vt,
@@ -206,10 +234,10 @@ class TestQueueAllowance:
             failed((await c).result, FailureKind.TIMEOUT)
             assert model.inputs == ["a", "b", "c"]  # b's retry was never sent
 
-    async def test_a_max_size_input_check_waits_at_most_its_300ms_allowance(self):
-        # R6.3 after U7: the largest input check (16K, 200 questions) keeps its full 300 ms
-        # of queue allowance under the 4,000 ms cap. Behind four calls just started, the
-        # predicted wait (628 ms) is more, so it fails fast.
+    async def test_a_max_size_input_check_waits_at_most_its_400ms_allowance(self):
+        # R6.3 after U7: the largest input check (16K, 200 questions) keeps its full 400 ms
+        # of queue allowance under the 4,000 ms cap. Behind four calls that hang, it waits
+        # that long and no longer.
         h = Harness()
         h.model.latency_s = 5.0
         hung = [asyncio.ensure_future(h.decide(guard_point="output")) for _ in range(4)]
@@ -219,10 +247,9 @@ class TestQueueAllowance:
             questions=questions(200),
         )  # fmt: skip
         result = admission_failure(big.result, REASON_ADMISSION_WAIT)
-        assert "predicted queue wait 628 ms exceeds the remaining queue allowance 300 ms" in (
-            result.message
-        )
-        assert h.elapsed == 0
+        assert "queue allowance ran out while queued" in result.message
+        assert h.elapsed == pytest.approx(0.4)
+        assert big.timing.provider_calls == 0
         for task in hung:
             failed(await task, FailureKind.TIMEOUT)
 
@@ -251,14 +278,20 @@ class TestRetryHint:
 
     @pytest.mark.parametrize(("arrives_at", "hint"), [(0.0, 250), (0.1, 150), (0.24, 100)])
     async def test_admission_wait_hint_is_the_predicted_wait(self, arrives_at, hint):
-        # One slot, held by a call expected to take 250 ms. The hint is the same prediction
-        # admission used: the holder's remaining expected time (clamped up to 100 ms).
+        # One slot, held by a call expected to take 350 ms, and a 100 ms allowance. The hint
+        # is the prediction at the moment of refusal, 100 ms after arrival: the holder's
+        # remaining expected time (clamped up to 100 ms).
         vt = VirtualTime()
         model = ScriptedModel(vt, (5.0, None))
         gateway = gateway_on(
             vt,
             model,
-            GatewayConfig(max_in_flight_per_key=1, expected_latency_s=0.25, **ONE_ATTEMPT),
+            GatewayConfig(
+                max_in_flight_per_key=1,
+                expected_latency_s=0.35,
+                queue_waits_s={"output": 0.1},
+                **ONE_ATTEMPT,
+            ),
         )
         holder = asyncio.ensure_future(timed(gateway))
         await asyncio.sleep(0)

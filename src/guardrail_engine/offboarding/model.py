@@ -71,6 +71,14 @@ OFFBOARD_TABLES: Final[tuple[OffboardTable, ...]] = (
     OffboardTable("tenant_drafts", "W", "the working draft bundle"),
     OffboardTable("tenant_candidates", "W", "the rollout candidate pointer"),
     OffboardTable("tenant_tools", "W", "the tool registry (tenant-written descriptions)"),
+    OffboardTable("tenant_agent_names", "W", "the agents' readable names (tenant-written)"),
+    OffboardTable(
+        "tenant_agent_changes", "W", "agent changes asked for approval (they hold a name)"
+    ),
+    OffboardTable("agent_runs", "W", "runs started with the context issuer (ids and times)"),
+    OffboardTable(
+        "tenant_known_payees", "W", "the tenant's known payees (keyed hashes, hints and labels)"
+    ),
 )
 """In deletion order: a child before its parent (examples before sets). ``decision_records``
 also cascades to its rules, which are listed first so they get their own receipt."""
@@ -96,6 +104,10 @@ CLASS_A_TABLES: Final = frozenset(
         "tenant_approvals",  # approvals (R3 class A): hashes and actors, no content
         "tenant_approval_audit",
         "escalation_audit",
+        "agent_registrations",  # M8-04: ids and settings; the issuer signs nothing for the tenant
+        "agent_registry_audit",  # who did what to which agent; never its name
+        "agent_keys",  # public keys and their thumbprints
+        "tenant_known_payee_audit",  # who added, approved or removed an entry; never the payee
         "stored_content_audit",  # M5-03: who read stored content (class A; never the content)
         "platform_audit",  # the platform's own actions (a re-pin names the tenant), append-only
         "retention_receipts",

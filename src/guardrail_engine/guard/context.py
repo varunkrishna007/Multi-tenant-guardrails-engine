@@ -60,6 +60,19 @@ class VerifiedContext:
     tenant_id: str
     expires_at: float
     _mint: InitVar[object] = None
+    agent_id: str | None = None
+    """M8-04: the agent a ``v3`` context names; None for ``v1`` and ``v2``, which name none."""
+    run_id: str | None = None
+    run_started_at: int | None = None
+    """M8-04: the run a ``v3`` context belongs to, both or neither: M6-04's run state is kept
+    under them."""
+    end_user: str | None = None
+    end_user_key_since: int | None = None
+    end_user_key_outdated: bool | None = None
+    """M6-04 step 5: the end user a ``v4`` context is for, as the issuer's pseudonym (32 hex
+    characters, never the person's id), when the end-user key in use was last changed (Unix
+    seconds; 0: never), and whether the pseudonym was made under another key than that one. All
+    three or none, and only with a run."""
     scope: TenantScope = field(init=False, repr=False, compare=False)
     """The tenant as a :class:`~guardrail_engine.tenant_scope.TenantScope`: the only form the
     policy store accepts."""

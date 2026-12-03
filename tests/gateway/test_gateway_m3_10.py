@@ -509,15 +509,17 @@ class TestWaitThenFail:
         assert timed.timing.queue_wait_ms == pytest.approx(80, abs=1)
         assert timed.timing.provider_calls == 1
 
-    async def test_a_call_that_cannot_fit_the_allowance_fails_fast_with_no_provider_call(self):
-        rig = Rig(config_for(estimate_of(text(0)), 0.5))
+    async def test_a_call_that_cannot_fit_the_allowance_waits_it_out_with_no_provider_call(self):
+        # The tokens are 700 ms away and the output allowance is 400 ms: the call queues
+        # (the predicted wait refuses nothing), and is refused when the allowance runs out.
+        rig = Rig(config_for(estimate_of(text(0)), 0.7))
         rig.drain_bucket()
         timed = await rig.check("output")
         token_rate_failure(timed, "token_rate")
-        assert timed.timing.queue_wait_ms == 0
-        assert rig.vt.now_s == T0  # failed fast
+        assert timed.timing.queue_wait_ms == pytest.approx(400, abs=1)
+        assert rig.vt.now_s == pytest.approx(T0 + 0.4, abs=0.001)
         assert rig.model.started == 0
-        assert timed.retry_after_ms == 500  # the bucket's refill time for its tokens
+        assert timed.retry_after_ms == pytest.approx(300, abs=1)  # what was left to refill
         await rig.drain()
         assert rig.meter.token_rate_fail_fasts(PROJECT, cause=CAUSE_BUCKET) == 1
         assert rig.meter.token_rate_fail_fasts(PROJECT, tenant_id="t_a") == 1
@@ -536,7 +538,8 @@ class TestWaitThenFail:
     async def test_a_call_waits_in_the_queue_and_then_fails_when_others_take_its_turn(self):
         # Empty bucket, one call's tokens per 80 ms. A tool_result call (allowance 250 ms
         # here) predicts 80 ms and waits. At 50 ms three input checks arrive and go in front
-        # of it: its turn is now 300 ms away. It has waited, and it now fails with no call.
+        # of it: its turn is now 320 ms after the start. It waits until its 250 ms
+        # allowance runs out, and fails with no call.
         queue_waits = {"input": 0.30, "tool_result": 0.25, "output": 0.1}
         rig = Rig(
             config_for(estimate_of(text(0)), 0.08),
@@ -551,14 +554,17 @@ class TestWaitThenFail:
         inputs = [rig.start("input", input=text(i + 1)) for i in range(3)]
         failed = await late
         token_rate_failure(failed, "token_rate")
-        assert failed.timing.queue_wait_ms == pytest.approx(50, abs=1)
+        assert failed.timing.queue_wait_ms == pytest.approx(250, abs=1)
         assert failed.timing.provider_calls == 0
         served = [await t for t in inputs]
         assert all(isinstance(s.result, Answered) for s in served)
         assert [inp for _, inp in rig.model.starts] == [text(1), text(2), text(3)]  # not text(9)
 
     async def test_the_allowance_per_guard_point_applies(self):
-        # A 250 ms wait fits input (300 ms) and tool_result (400 ms), not the critical path.
+        # With allowances of their own set, a 250 ms wait for tokens fits input (300 ms) and
+        # tool_result (400 ms), and not the three allowed 100 ms.
+        allowances = {"input": 0.3, "tool_result": 0.4, "output": 0.1, "plan": 0.1,
+                      "tool_call": 0.1}  # fmt: skip
         for guard_point, fits in [
             ("input", True),
             ("tool_result", True),
@@ -566,7 +572,10 @@ class TestWaitThenFail:
             ("plan", False),
             ("tool_call", False),
         ]:
-            rig = Rig(config_for(estimate_of(text(0)), 0.25))
+            rig = Rig(
+                config_for(estimate_of(text(0)), 0.25),
+                gateway_config=GatewayConfig(queue_waits_s=allowances),
+            )
             rig.drain_bucket()
             timed = await rig.check(guard_point)
             if fits:
@@ -1016,7 +1025,7 @@ class TestFailFastAlert:
 
     async def test_a_rare_fail_fast_among_many_checks_raises_no_alert(self):
         rig = Rig(
-            config_for(estimate_of(text(0)), 0.2, burst_capacity_s=30.0),
+            config_for(estimate_of(text(0)), 0.5, burst_capacity_s=30.0),  # past the allowance
             model_kwargs={"actual": 1},
         )
         window = rig.limiter.window

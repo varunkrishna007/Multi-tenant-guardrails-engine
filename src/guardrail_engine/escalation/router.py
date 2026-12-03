@@ -122,9 +122,14 @@ def request_from_check(
         held = held[:MAX_CONTENT_CHARS]
     item = EscalationItem(
         id=item_id_for(
-            scope.tenant_id, verdict.request_id, verdict.guard_point, verdict.content_sha256
+            scope.tenant_id,
+            verdict.request_id,
+            verdict.guard_point,
+            verdict.content_sha256,
+            verdict.agent_id,
         ),
         tenant_id=scope.tenant_id,
+        agent_id=verdict.agent_id,
         request_id=verdict.request_id,
         guard_point=verdict.guard_point,
         created_at=verdict.checked_at,
@@ -285,6 +290,7 @@ class EscalationRouter:
             rules=tuple((r.key, r.action, r.mode) for r in item.rules),
             content_available=item.content_held,
             candidate_rules=item.candidate_rules,
+            agent_id=item.agent_id,
         )
         # The outbox is synchronous (it may wait on a database): off the loop, so a slow one
         # costs this worker its timeout, not the event loop.

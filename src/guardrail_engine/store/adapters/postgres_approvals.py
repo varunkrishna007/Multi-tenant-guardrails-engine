@@ -11,6 +11,7 @@ transaction (:func:`guardrail_engine.store.adapters.approval_sql.consume`), not 
 from __future__ import annotations
 
 import contextlib
+import json
 from datetime import datetime
 from typing import Any
 
@@ -82,9 +83,11 @@ class _ScopedPostgresApprovals:
         async with self._conn() as conn:
             await conn.execute(
                 "INSERT INTO tenant_approvals (tenant_id, id, action, draft_hash, version, "
-                "requested_by, requested_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                "requested_by, requested_at, expires_at, loosened_agents) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
                 tenant_id, approval.id, approval.action, approval.draft_hash, approval.version,
                 approval.requested_by, approval.requested_at, approval.expires_at,
+                json.dumps([a.to_json() for a in approval.loosened]),
             )  # fmt: skip
             await append_event(conn, event)
 

@@ -74,6 +74,12 @@ Section                        What it holds, and where each default is defined
                                user information), ``transport_timeout_s``,
                                ``keepalive_expiry_s`` (M1-10). Defaults are ``GeminiConfig``'s,
                                in ``decision/adapters/gemini.py``.
+``serving_copies``             How many copies serve checks (M7-10 step 5; default 1). It divides
+                               the key's slots and, while the shared store is down, every share.
+``shared_store``               :class:`SharedStoreSettings`: the Redis-compatible store several
+                               copies share (``kind``, ``namespace``, the timeouts,
+                               ``slow_ms``, ``retry_s``). Its URL comes from
+                               ``GUARDRAIL_SHARED_STORE_URL`` only.
 ``store``                      Which policy store to build: ``memory`` (default) or
                                ``postgres``.
 ``catalog``                    The floor files, pack files and tier-required packs the catalog
@@ -298,6 +304,30 @@ class StoreSettings(_Section):
     security off."""
 
 
+class SharedStoreSettings(_Section):
+    """The store that the copies of the guard service share (M7-10 step 5). Its URL, which
+    holds the password, comes from ``GUARDRAIL_SHARED_STORE_URL`` only."""
+
+    kind: Literal["memory", "redis"] = "memory"
+    """``redis``: a Redis-compatible server such as Valkey (the ``shared`` extra). ``memory``:
+    nothing is shared, so one copy only."""
+    namespace: str = Field(default="mute", pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")
+    """The start of every key. Deployments that share a server need different ones."""
+    timeout_ms: float = Field(default=50.0, ge=5, le=500)
+    """The most one connection or reply of a **synchronous** call may take: the rate limits and
+    the provider health. It is also the longest one such call can stall every request in the
+    copy."""
+    async_timeout_ms: float = Field(default=250.0, ge=20, le=2000)
+    """The most an **asynchronous** call may take: the repeat counts and the refusal cap. These
+    delay only the check that makes them. The time includes what the event loop was doing
+    meanwhile, so a short limit would take a healthy store out of a busy copy."""
+    slow_ms: float = Field(default=10.0, gt=0, le=500)
+    """Synchronous calls slower than this count against the store: a few of them and it is
+    treated as down."""
+    retry_s: float = Field(default=2.0, ge=0.1, le=60)
+    """How long a store that is down is left alone before it is tried again."""
+
+
 class CatalogSettings(_Section):
     floor_files: tuple[Path, ...] = (DEFAULT_FLOOR_FILE, NEXT_FLOOR_FILE)
     """Platform floor files in the flat ``floor/rules.json`` format (M1-08), one per floor
@@ -416,6 +446,22 @@ class ProjectsSettings(_Section):
     characters, not ``default`` (the shared pool's own label). Each serves one tenant."""
 
 
+class RunLimitSettings(_Section):
+    """The run state that limits over a run need (M6-04, docs/m6-04-run-store.md)."""
+
+    store: Literal["memory", "shared"] | None = None
+    """Where runs are kept. **No default: without it a bundle with a limit that judges a run
+    can't be published, and a published one's money calls are held.** ``memory`` is this
+    process's own, right only where exactly one engine process serves checks (with a Postgres
+    store it also holds a lease there). ``shared`` is the shared store. Either needs
+    ``serving_copies`` declared."""
+    lifetime_s: int = Field(default=86_400, ge=60, le=7 * 86_400)
+    """A run's life from its start. Keep it at least the context issuer's: a longer-lived
+    handle's calls are held once the run is past this."""
+    max_runs_per_tenant: int = Field(default=10_000, ge=1, le=1_000_000)
+    max_calls_per_run: int = Field(default=1_000, ge=1, le=1_000)
+
+
 class EngineSettings(_Section):
     """Every platform setting of the engine. See the module docstring for each section."""
 
@@ -436,6 +482,14 @@ class EngineSettings(_Section):
     guard: GuardSettings = Field(default_factory=GuardSettings)
     gemini: GeminiSettings = Field(default_factory=GeminiSettings)
     store: StoreSettings = Field(default_factory=StoreSettings)
+    run_limits: RunLimitSettings = Field(default_factory=RunLimitSettings)
+    serving_copies: int = Field(default=1, ge=1, le=64)
+    """How many copies of the engine serve checks, counting the old and new ones that serve at
+    once during a rolling restart. Each takes its part of ``gateway.max_in_flight_per_key``
+    (rounded down), and while the shared store is down allows its part of every share. More than
+    one needs ``shared_store``. A number lower than the truth lets the limits through by that
+    much; nothing can check it."""
+    shared_store: SharedStoreSettings = Field(default_factory=SharedStoreSettings)
     catalog: CatalogSettings = Field(default_factory=CatalogSettings)
     shutdown: ShutdownSettings = Field(default_factory=ShutdownSettings)
     class_a_audit: ClassAAuditSettings = Field(default_factory=ClassAAuditSettings)
@@ -503,7 +557,36 @@ class EngineSettings(_Section):
             *_gemini_problems(self.gemini),
             *_shutdown_problems(self),
             *self._project_problems(),
+            *self._copies_problems(),
+            *self._run_limit_problems(),
         ]
+
+    def _copies_problems(self) -> list[str]:
+        slots = self.gateway.max_in_flight_per_key
+        if self.serving_copies <= slots:
+            return []
+        return [
+            f"serving_copies: {self.serving_copies} copies can't share "
+            f"gateway.max_in_flight_per_key = {slots}: each needs at least one slot"
+        ]
+
+    def _run_limit_problems(self) -> list[str]:
+        """M6-04: the two declarations that limits over a run need, and what they must fit."""
+        store = self.run_limits.store
+        if store is None:
+            return []
+        if "serving_copies" not in self.model_fields_set:
+            return [
+                "run_limits.store: declare serving_copies too, the number of engine processes "
+                "that serve checks; its default doesn't count as a declaration"
+            ]
+        if store == "memory" and self.serving_copies != 1:
+            return [
+                "run_limits.store: 'memory' keeps each run in one process, so it needs "
+                f"serving_copies = 1, not {self.serving_copies}: more processes would split "
+                'every limit. Use "shared"'
+            ]
+        return []
 
     def dedicated_project_labels(self) -> tuple[str, ...]:
         """The dedicated projects, in the order a regulated tenant is handed them (sorted)."""
@@ -588,9 +671,14 @@ class EngineSettings(_Section):
         return platform.max_chunks_per_result * per_call
 
     def effective_gateway(self) -> GatewayConfig:
-        """The gateway's config with the project's limiter (M3-10) and the quotas (M3-07)
-        filled in from their sections, unless ``gateway`` sets them itself."""
+        """One copy's gateway config: with the project's limiter (M3-10) and the quotas (M3-07)
+        filled in from their sections, unless ``gateway`` sets them itself, and with this
+        copy's part of the key's slots (``serving_copies``)."""
         changes: dict[str, Any] = {}
+        if self.serving_copies > 1:
+            changes["max_in_flight_per_key"] = max(
+                1, self.gateway.max_in_flight_per_key // self.serving_copies
+            )
         if self.gateway.token_rate is None:
             changes["token_rate"] = self.effective_token_rate()
         if self.gateway.quotas is None:

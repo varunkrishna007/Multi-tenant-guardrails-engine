@@ -36,8 +36,9 @@ from __future__ import annotations
 import math
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from guardrail_engine.decision.port import UNRECOGNISED_CODE as UNRECOGNISED_CODE
 from guardrail_engine.decision.port import FailureKind, ProblemKind
@@ -196,6 +197,16 @@ class DeterministicHit(_Frozen):
     checks (the cross-tenant scan and the size limit), which no tenant can disable."""
     count: int = 1
     """How many matches the rule had (deny patterns); 1 for the others."""
+    would_be: DeterministicAction | None = None
+    """A money limit that only logs (M6-04): what it would have done, ``escalate`` or
+    ``block``. Left out of a dump when unset, so every other hit reads as it did."""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_would_be(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("would_be") is None:
+            data.pop("would_be", None)
+        return data
 
 
 def escalated_by_deterministic(
@@ -320,6 +331,12 @@ class Verdict(_Frozen):
     request_id: str
     tenant_id: str | None
     """The tenant from the verified signed context; None if it didn't verify."""
+    agent_id: str | None = None
+    """M8-04: the agent the verified context names; None for a context that names none (``v1``,
+    ``v2``). Never without a tenant."""
+    agent_profile: str | None = Field(default=None, exclude=True)
+    """M8-06: the agent profile that judged the check, None for the tenant's policy alone. **For
+    the decision record only:** it is left out of every dump, so the caller isn't told it."""
     claimed_tenant_id: str | None = None
     """The tenant id the request payload claimed, when it differs from the verified one."""
     guard_point: str

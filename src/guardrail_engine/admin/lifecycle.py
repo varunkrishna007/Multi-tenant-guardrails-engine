@@ -9,7 +9,9 @@ immutable and numbered per tenant. The state machine, in full:
   because with no active version every check is ``policy_unavailable``. A shadow first publish is
   refused (``NoActiveVersionError``): there is nothing to shadow.
 * A publish while a candidate exists is refused (``CandidateExistsError``): promote or abandon it.
-* ``set_percent`` changes the candidate's share of conversations (1 to 100).
+* ``set_percent`` changes the candidate's share of conversations (1 to 100). A larger share for
+  an enforce candidate published without an approval takes one where publishing takes two people
+  (M8-06).
 * ``promote`` makes the candidate the active version at 100%. A shadow candidate is promoted to
   ``enforce``, so the enforce gates run.
 * ``abandon`` drops the candidate; its version stays stored.
@@ -32,13 +34,21 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
-from guardrail_engine.admin.approvals import ApprovalUse, InMemoryApprovalStore
+from guardrail_engine.admin.approvals import (
+    ApprovalStaleError,
+    ApprovalUse,
+    InMemoryApprovalStore,
+    check_usable,
+    loosened_snapshot,
+)
 from guardrail_engine.admin.service import DraftServiceError
 from guardrail_engine.policy.canonical import sha256_of
 from guardrail_engine.policy.diff import DiffEntry
 from guardrail_engine.policy.document import ParsedBundle
+from guardrail_engine.policy.loosening import LooseningChange
+from guardrail_engine.policy.profiles import document_rules, reachable_profiles
 from guardrail_engine.store.port import PolicyStore, ScopedPolicyStores, ScopeMismatchError
 from guardrail_engine.tenant_scope import TenantScope
 
@@ -79,27 +89,35 @@ class RuleSnapshot:
     id: str
     mode: str
     fingerprint: str
+    idle: bool = False
+    """A rule of an agent profile that no agent would be judged by (M8-06): no check asks it,
+    so its time in a version is no soak."""
 
 
 def rule_snapshots(document: dict[str, Any]) -> tuple[RuleSnapshot, ...]:
+    """Every tenant rule of the document, a profile's too (M8-06). A profile rule's
+    fingerprint names its profile: a rule moved to other agents starts its soak again."""
+    reachable = reachable_profiles(document)
     out = []
-    for rule in document.get("rules", []):
-        if not isinstance(rule, dict) or not isinstance(rule.get("id"), str):
+    for rule, profile in document_rules(document):
+        if not isinstance(rule.get("id"), str):
             continue
+        said = {
+            "question": rule.get("question"),
+            "true_description": rule.get("true_description"),
+            "false_description": rule.get("false_description"),
+            "block_at": rule.get("block_at"),
+            "escalate_at": rule.get("escalate_at"),
+            "guard_points": sorted(rule.get("guard_points", [])),
+        }
+        if profile is not None:  # a tenant rule's fingerprint is what it was
+            said["profile"] = profile
         out.append(
             RuleSnapshot(
                 rule["id"],
                 str(rule.get("mode", "enforce")),
-                sha256_of(
-                    {
-                        "question": rule.get("question"),
-                        "true_description": rule.get("true_description"),
-                        "false_description": rule.get("false_description"),
-                        "block_at": rule.get("block_at"),
-                        "escalate_at": rule.get("escalate_at"),
-                        "guard_points": sorted(rule.get("guard_points", [])),
-                    }
-                ),
+                sha256_of(said),
+                idle=profile is not None and profile not in reachable,
             )
         )
     return tuple(out)
@@ -137,6 +155,9 @@ class PublishEvent:
     on the fly). No tenant route can set it."""
     repin_drops: tuple[dict[str, Any], ...] = ()
     """The floor overrides the re-pin dropped, with the old and the new floor value."""
+    loosening: tuple[LooseningChange, ...] = ()
+    """The agents whose loosening this changes (M8-06): from the active version to the new one
+    (a ``publish``) or to the target (a ``rollback``)."""
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
@@ -203,6 +224,16 @@ class ApprovalRequiredError(DraftServiceError):
     it is refused rather than let through (HTTP 409)."""
 
 
+class ShareNeedsApprovalError(ApprovalRequiredError):
+    """Raising the share of an enforce candidate that was published without an approval needs
+    two-person approval for this tenant (M8-06, HTTP 409 ``approval_required``)."""
+
+
+class RollbackNeedsApprovalError(ApprovalRequiredError):
+    """A rollback that gives an agent a loosening the active version doesn't needs two-person
+    approval for this tenant (M8-06, HTTP 409 ``approval_required``)."""
+
+
 class GoldenUnavailableError(DraftServiceError):
     """The evidence gate needs the golden sets and none are configured (HTTP 503)."""
 
@@ -253,8 +284,16 @@ class LifecycleStore(Protocol):
         ...
 
     async def set_percent(
-        self, tenant_id: str, percent: int, *, expected: LifecycleState, event: PublishEvent
-    ) -> None: ...
+        self,
+        tenant_id: str,
+        percent: int,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+        approval: ApprovalUse | None = None,
+    ) -> None:
+        """As :meth:`publish` for the approval (M8-06): a raise that needs one."""
+        ...
 
     async def promote(
         self,
@@ -272,8 +311,16 @@ class LifecycleStore(Protocol):
     ) -> None: ...
 
     async def rollback(
-        self, tenant_id: str, target: int, *, expected: LifecycleState, event: PublishEvent
-    ) -> None: ...
+        self,
+        tenant_id: str,
+        target: int,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+        approval: ApprovalUse | None = None,
+    ) -> None:
+        """As :meth:`publish` for the approval (M8-06)."""
+        ...
 
     async def activate_new(
         self,
@@ -283,9 +330,11 @@ class LifecycleStore(Protocol):
         *,
         expected: LifecycleState,
         event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         """Store ``parsed`` as a new version, make it the active one and drop any candidate, in
-        one step with ``event``: a rollback that had to be re-pinned (M2-09, R5.6)."""
+        one step with ``event``: a rollback that had to be re-pinned (M2-09, R5.6). As
+        :meth:`publish` for the approval."""
         ...
 
 
@@ -336,6 +385,11 @@ class InMemoryLifecycleStore:
     approvals: InMemoryApprovalStore | None = None
     """Where a publish or promotion consumes its two-person approval (M5-02); required to pass
     one."""
+    agents: Any | None = None
+    """The registrar's store (M8-06), for an approval that has to be read against it."""
+    in_memory: ClassVar[bool] = True
+    """What an in-memory registrar looks for before it takes this store's versions as the
+    ones to read."""
 
     offboard_tables = ("tenant_candidates",)
 
@@ -411,7 +465,24 @@ class _ScopedMemoryLifecycle:
         approvals = self._store.approvals
         if approvals is None:
             raise RuntimeError("this lifecycle store was built without an approval store")
+        if approval.loosened_ids is not None:
+            await self._same_agents(tenant_id, approval)
         return approvals.consume(tenant_id, approval)
+
+    async def _same_agents(self, tenant_id: str, use: ApprovalUse) -> None:
+        """M8-06: the loosened agents must be as the approval holds them. Refused where they
+        can't be read. Nothing here yields to the event loop between the read and the write."""
+        approvals, registry = self._store.approvals, self._store.agents
+        assert approvals is not None and use.loosened_ids is not None
+        row = await approvals.scoped(self._scope).get(tenant_id, use.approval_id)
+        if row is None:
+            return  # consuming it says that there is none
+        if registry is None:
+            raise ApprovalStaleError()
+        records = await registry.scoped_for_registrar(self._scope).records()
+        if loosened_snapshot(records, use.loosened_ids) != row.loosened:
+            check_usable(row, use)  # its own error first, if it has one
+            raise ApprovalStaleError()
 
     def _give_back(self, tenant_id: str, previous: Any) -> None:
         if previous is not None and self._store.approvals is not None:
@@ -480,9 +551,25 @@ class _ScopedMemoryLifecycle:
         self._record(tenant_id, event)
 
     async def set_percent(
-        self, tenant_id: str, percent: int, *, expected: LifecycleState, event: PublishEvent
+        self,
+        tenant_id: str,
+        percent: int,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         self._check(tenant_id)
+        previous = await self._spend(tenant_id, approval)
+        try:
+            await self._set_percent(tenant_id, percent, expected=expected, event=event)
+        except BaseException:
+            self._give_back(tenant_id, previous)
+            raise
+
+    async def _set_percent(
+        self, tenant_id: str, percent: int, *, expected: LifecycleState, event: PublishEvent
+    ) -> None:
         await self._expect(tenant_id, expected)
         assert expected.candidate is not None
         c = expected.candidate
@@ -510,9 +597,25 @@ class _ScopedMemoryLifecycle:
         self._record(tenant_id, event)
 
     async def rollback(
-        self, tenant_id: str, target: int, *, expected: LifecycleState, event: PublishEvent
+        self,
+        tenant_id: str,
+        target: int,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         self._check(tenant_id)
+        previous = await self._spend(tenant_id, approval)
+        try:
+            await self._rollback(tenant_id, target, expected=expected, event=event)
+        except BaseException:
+            self._give_back(tenant_id, previous)
+            raise
+
+    async def _rollback(
+        self, tenant_id: str, target: int, *, expected: LifecycleState, event: PublishEvent
+    ) -> None:
         await self._expect(tenant_id, expected)
         await self._policies.set_active_version(
             tenant_id, target, expected_current=expected.active
@@ -528,8 +631,25 @@ class _ScopedMemoryLifecycle:
         *,
         expected: LifecycleState,
         event: PublishEvent,
+        approval: ApprovalUse | None = None,
     ) -> None:
         self._check(tenant_id)
+        previous = await self._spend(tenant_id, approval)
+        try:
+            await self._activate_new(tenant_id, parsed, bundle_hash, expected=expected, event=event)
+        except BaseException:
+            self._give_back(tenant_id, previous)
+            raise
+
+    async def _activate_new(
+        self,
+        tenant_id: str,
+        parsed: ParsedBundle,
+        bundle_hash: str,
+        *,
+        expected: LifecycleState,
+        event: PublishEvent,
+    ) -> None:
         await self._expect(tenant_id, expected)
         version = parsed.bundle.version
         if any(v.version == version for v in await self._policies.list_versions(tenant_id)):

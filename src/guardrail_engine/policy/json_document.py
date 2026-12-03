@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Literal, TypeVar
 
 from guardrail_engine.policy.canonical import canonical_json
@@ -226,3 +227,64 @@ def _policy_error(problem: JsonTextProblem) -> PolicyError:
             return error(
                 ErrorCode.SCHEMA_INVALID, path, f"{problem.detail} is not a valid JSON number"
             )
+
+
+MAX_LIMIT_DIGITS = 15
+"""A binary float round-trips a written number of up to 15 significant digits, so a limit line
+of no more digits than this is held exactly as written."""
+
+
+def _limit_sections(value: Any) -> list[tuple[tuple[int | str, ...], Any]]:
+    """Every ``run_limits`` a bundle can have, with where it is."""
+    if not isinstance(value, dict):
+        return []
+    found: list[tuple[tuple[int | str, ...], Any]] = [(("run_limits",), value.get("run_limits"))]
+    section = value.get("agent_profiles")
+    profiles = section.get("profiles") if isinstance(section, dict) else None
+    if isinstance(profiles, dict):
+        for name, profile in profiles.items():
+            if not isinstance(profile, dict):
+                continue
+            at: tuple[int | str, ...] = ("agent_profiles", "profiles", name)
+            found.append(((*at, "run_limits"), profile.get("run_limits")))
+            if isinstance(loosens := profile.get("loosens"), dict):
+                found.append(((*at, "loosens", "run_limits"), loosens.get("run_limits")))
+    return found
+
+
+def wide_limit_numbers(text: str | bytes | bytearray) -> list[PolicyError]:
+    """The numbers under a ``run_limits``, the bundle's or an agent profile's, written with
+    more than :data:`MAX_LIMIT_DIGITS`
+    significant digits, as errors at their paths. A limit line is read as a binary float, which
+    would round such a number (``999999999999999.99`` reads as ``1e15``), and a line held
+    differently from how it was written must be refused, not rounded. Text only: a document
+    handed over as parsed values has already been through a float. Parsing that text again is
+    left to a document that has ``run_limits``."""
+    if b"run_limits" not in (text if isinstance(text, bytes | bytearray) else text.encode()):
+        return []
+    try:
+        value = json.loads(text, parse_float=Decimal, parse_constant=_NonFinite)
+    except (ValueError, RecursionError):
+        return []  # the strict parse reports it
+    problems: list[PolicyError] = []
+    stack: list[tuple[tuple[int | str, ...], Any]] = list(reversed(_limit_sections(value)))
+    while stack:
+        loc, item = stack.pop()
+        if isinstance(item, Decimal) and item.is_finite():
+            digits = list(item.as_tuple().digits)
+            while digits and digits[-1] == 0:
+                digits.pop()
+            if len(digits) > MAX_LIMIT_DIGITS:
+                problems.append(
+                    error(
+                        ErrorCode.RUN_LIMIT_AMOUNT_INVALID,
+                        json_path(loc),
+                        f"at most {MAX_LIMIT_DIGITS} significant digits, so that the number is "
+                        "held exactly as written",
+                    )
+                )
+        elif isinstance(item, dict):
+            stack.extend(((*loc, k), v) for k, v in reversed(item.items()))
+        elif isinstance(item, list):
+            stack.extend(((*loc, i), v) for i, v in reversed(list(enumerate(item))))
+    return problems

@@ -347,6 +347,9 @@ def test_the_routes_are_the_endpoint_table_rows_built_so_far(app):
         "/platform/packs",  # later
         "/guardrails/tier",  # M5-01: only when the app is given a tier service (test_m5_01_http)
         "/provider/degraded",  # M7-11: only when the app is given the provider-health service
+        "/guardrails/agent",  # M8-04: only with the agent service (test_m8_04_agents_http)
+        "/guardrails/known-payees",  # M6-04: only with the known-payee service
+        "/guardrails/run-store",  # M6-04 step 5: only with the run-store service
     )
     table = {
         (e.method, e.route) for e in ENDPOINTS if not any(part in e.route for part in not_built_yet)
@@ -1560,3 +1563,49 @@ async def test_a_clear_that_cannot_be_recorded_does_not_happen(client, key, admi
     admin.nightly_quarantine.append = real
     assert r.status_code == 503
     assert list(await admin.nightly_quarantine.quarantined("live")) == ["acme|platform/floor@2"]
+
+
+async def test_a_map_change_on_a_two_person_tenant_needs_another_administrator_over_http(
+    client, key, admin
+):
+    from guardrail_engine.guard.tenants import TenantProfile
+    from guardrail_engine.policy.catalog import TenantAttributes
+
+    admin.tenants._profiles[ALPHA] = TenantProfile.build(
+        TenantAttributes(tenant_id=ALPHA), "insurance", slug="alpha", require_two_person=True
+    )
+    mapped = {"effect": "payment", "amount": "amount", "currency": "EUR", "payee": "to"}
+    json_headers = {"Content-Type": "application/json"}
+
+    async def put_map(money):
+        body = json.dumps({"description": "Pays a claim.", "money": money})
+        return await client.put(
+            tool_url("claims.pay"),
+            content=body,
+            headers={**json_headers, **auth(key, "guardrail_admin")},
+        )
+
+    assert (await put_map(mapped)).status_code == 201
+    held = (await put_map(None)).json()["tool"]
+    raw = json.dumps(
+        {
+            "decision": "approve",
+            "description_hash": held["pending"]["description_hash"],
+            "money_hash": held["pending"]["money_hash"],
+        }
+    )
+
+    async def approve(*roles, sub):
+        return await client.post(
+            tool_url("claims.pay", "/review"),
+            content=raw,
+            headers={**json_headers, **auth(key, *roles, sub=sub)},
+        )
+
+    reviewer_only = await approve("guardrail_reviewer", sub="bob")
+    assert reviewer_only.status_code == 403
+    assert reviewer_only.json()["error"]["code"] == "admin_required"
+    submitter = await approve("guardrail_admin", "guardrail_reviewer", sub="alice")
+    assert submitter.status_code == 403 and submitter.json()["error"]["code"] == "self_review"
+    other = await approve("guardrail_admin", "guardrail_reviewer", sub="bob")
+    assert other.status_code == 200 and other.json()["tool"]["money"] is None

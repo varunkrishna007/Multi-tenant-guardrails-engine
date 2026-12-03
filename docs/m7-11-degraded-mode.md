@@ -67,8 +67,17 @@ What counts, and what doesn't:
 `GET /v1/platform/provider/degraded` shows each gateway's state (shared pool and each dedicated
 project): whether it is degraded, whether held, how it opened, and the seconds to the next probe.
 `PUT /v1/platform/provider/degraded` with `{"degraded": true|false, "reason": "..."}` holds or
-lifts it for every gateway in the process. Held, every check fails at once as `provider_degraded`
-with **no probe** and no `retry_after_ms`, until the operator lifts it.
+lifts it. Held, every check fails at once as `provider_degraded` with **no probe** and no
+`retry_after_ms`, until the operator lifts it.
+
+**Read `reaches` in the answer before you rely on the hold.**
+
+| `reaches` | |
+|---|---|
+| `every_copy` | written to the [shared store](m7-10-shared-store.md). Each copy applies it at its next check |
+| `this_process` | **only checks made in the process that serves this Admin API route are held.** There is no shared store, or it couldn't be written. **A guard service that runs apart from the Admin API doesn't see the hold, even with one copy.** With a store that was down, set the hold again once it is back |
+
+The status route shows the gateways of the process that answers it, not those of other copies.
 
 * **Platform operators only**, like the other `/v1/platform` routes. A tenant credential, with any
   role and on any tenant, gets 403 `not_platform_operator`, and nothing changes (tested).
@@ -89,9 +98,10 @@ with **no probe** and no `retry_after_ms`, until the operator lifts it.
 
 ## Residuals (stated, not fixed)
 
-* **Per process, like the auth breaker.** Each replica learns an outage on its own (5 calls
-  each) and probes on its own; an operator's hold is per process too, so with several replicas it
-  is set on each. Shared state across service replicas is deferred (M7-10 step 5).
+* **Detection is per copy.** Each copy needs its own run of failures to trip. With a
+  [shared store](m7-10-shared-store.md) the open breaker, the probe's turn and the operator's hold
+  are then shared; without one, each copy learns and probes on its own, and a hold reaches one
+  process. The auth breaker is per copy either way.
 * **One tenant on a quiet key can still trip it.** If only one tenant is calling a key, its own
   failures open it, for about 5 s per cycle until a healthy probe closes it. A real outage that
   only one tenant's traffic sees is also learned a little more slowly on a busy key.

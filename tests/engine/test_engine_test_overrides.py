@@ -230,4 +230,4 @@ async def test_override_use_is_on_the_bootstrap_class_a_event(caplog):
     [record] = [r for r in caplog.records if r.name == ADMIN_AUDIT_LOGGER]
     event = json.loads(record.getMessage().split(" ", 4)[-1])
     assert event["test_overrides"] == ["nonce_source"]
-    assert event["schema_version"] == 2
+    assert event["schema_version"] == 3

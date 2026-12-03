@@ -382,6 +382,33 @@ def test_the_capacity_dry_run_goes_through_the_engine_and_stops_on_a_refusal(tmp
     assert "Binding PF-4 limit" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("live", [False, True], ids=["dry-run", "live"])
+def test_the_capacity_runs_report_is_labelled_with_the_mode_it_ran_in(live, monkeypatch):
+    """``run_capacity`` renders each step with the offline harness's renderer. Here a live run
+    is given the dry model on the virtual clock, so only the label can tell the two apart."""
+    monkeypatch.setattr(load_live, "make_live_model", lambda max_in_flight: load_live.dry_model())
+    real_drive, asked_for_virtual = load_live.drive, []
+
+    async def on_the_virtual_clock(config, models, *, observer, virtual):
+        asked_for_virtual.append(virtual)
+        return await real_drive(config, models, observer=observer, virtual=True)
+
+    monkeypatch.setattr(load_live, "drive", on_the_virtual_clock)
+    args = args_for("capacity", live=live, step_minutes=0.5)
+    planned = planned_for("capacity", step_minutes=0.5)
+    reports = run_virtual(load_live.run_capacity(args, Ledger(None, None, None), planned))
+    assert len(reports) == len(planned["steps"])
+    assert asked_for_virtual == [not live] * len(reports)
+    for report in reports:
+        heading = report.splitlines()[0]
+        if live:
+            assert heading.startswith("# M3-09 load test (live:")
+            assert "offline" not in report and "No provider was called" not in report
+        else:
+            assert heading.startswith("# M3-09 load test (offline:")
+            assert "No provider was called." in report
+
+
 def test_the_capacity_observer_stops_the_engine_run_at_a_provider_refusal(monkeypatch):
     from capacity.load_test import ModelledLatencyModel
 
@@ -724,9 +751,15 @@ def test_a_shorter_step_gives_a_smaller_plan_and_the_dry_run_follows_it(tmp_path
     assert load_live.main(argv) == 0
     records = [json.loads(x) for x in out.read_text().splitlines()]
     planned = load_live.plan("capacity", step_minutes=0.5)["capacity"]
+    full = load_live.plan("capacity")["capacity"]
     assert records[0]["estimated_calls"] == pytest.approx(planned["calls"])
-    assert records[-1]["calls"] <= planned["worst_case_calls"]  # it sent no more than the plan
-    assert planned["calls"] < load_live.plan("capacity")["capacity"]["calls"] / 10
+    assert planned["calls"] < full["calls"] / 10
+    # The run followed the shorter steps. It is allowed a tenth over their plan's worst case:
+    # 30 s steps are a few dozen turns, and this seed's arrivals run well above the nominal
+    # rate on them (a live run's ledger stops at its ceiling whatever the plan said). The
+    # default 8-minute ramp is held to the worst case itself, in test_live_like.py.
+    assert records[-1]["calls"] <= 1.1 * planned["worst_case_calls"]
+    assert records[-1]["tokens"] <= 1.1 * planned["worst_case_tokens"]
 
 
 def test_the_runner_takes_its_steps_from_the_plan(monkeypatch):

@@ -73,12 +73,17 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Protocol, TypeVar
 
 from guardrail_engine.decision.types import Question
-from guardrail_engine.deterministic.rules import NO_CHECKS, GuardPointChecks
+from guardrail_engine.deterministic.rules import (
+    AGENT_MISSING_RULE,
+    AGENT_UNLISTED_RULE,
+    NO_CHECKS,
+    GuardPointChecks,
+)
 from guardrail_engine.guard.tenants import TenantDirectory, TenantProfile, profile_problem
 from guardrail_engine.guard.verdict import PolicySource
 from guardrail_engine.policy.catalog import (
@@ -90,6 +95,7 @@ from guardrail_engine.policy.catalog import (
 from guardrail_engine.policy.compiler import CompiledPolicy, CompiledRule, PolicyCompiler
 from guardrail_engine.policy.document import EXTENDS_REF_PATTERN, ParsedBundle
 from guardrail_engine.policy.errors import PolicyInvalidError
+from guardrail_engine.policy.schema import UNLISTED_BLOCK, UNLISTED_TENANT_POLICY
 from guardrail_engine.store.port import BundleIntegrityError, PolicyStore, ScopedPolicyStores
 from guardrail_engine.tenant_scope import TenantScope
 
@@ -106,6 +112,22 @@ class Compiler(Protocol):
 
 
 CompilerFactory = Callable[[Catalog, ToolRegistry, PlatformSettings], Compiler]
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileSelection:
+    """How a version with agent profiles (M8-06) picks a check's, at one guard point."""
+
+    unlisted: str
+    """``agent_profiles.unlisted_agents``: ``tenant_policy``, ``block`` or a profile's name."""
+    agents: Mapping[str, str]
+    checks: Mapping[str, GuardPointChecks]
+    """For each profile: the tenant's deterministic checks here with what it adds."""
+    rules: Mapping[str, tuple[Mapping[str, Question], Mapping[str, CompiledRule]]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    """For each profile with rules of its own here: the questions and rules that judge its
+    agents, its own beside the floor's, the packs' and the tenant's."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +169,62 @@ class GuardPointPolicy:
     """True for the healthcare profile (packs that need a BAA): an escalation item routed under
     this version expires 30 days from creation, resolved or not (R3 class D). Otherwise
     it goes 30 days after it is resolved."""
+    profile_selection: ProfileSelection | None = None
+    """None: the version has no agent profiles. (``profile`` is the tenant's, not an
+    agent's.)"""
+    agent_profile: str | None = None
+    """The agent profile whose checks these are, once one is picked."""
+    agent_refusal: str | None = None
+    """The rule that blocks the check before anything is judged, once none may judge it."""
+
+    def for_agent(self, agent_id: str | None) -> GuardPointPolicy:
+        """This policy as it judges a check whose **verified context** names ``agent_id``
+        (M8-06). Without profiles it is itself. With them, no agent is refused: nothing else
+        is sure to be as strict as the profile that agent has."""
+        selection = self.profile_selection
+        if selection is None:
+            return self
+        if agent_id is None:
+            return replace(self, agent_refusal=AGENT_MISSING_RULE)
+        name = selection.agents.get(agent_id, selection.unlisted)
+        if name == UNLISTED_BLOCK:
+            return replace(self, agent_refusal=AGENT_UNLISTED_RULE)
+        if name == UNLISTED_TENANT_POLICY:
+            return self
+        return self.with_profile(name)
+
+    def with_profile(self, name: str) -> GuardPointPolicy:
+        """This policy with what the profile ``name`` adds. ``KeyError`` if there is none."""
+        selection = self.profile_selection
+        if selection is None:
+            raise KeyError(name)
+        return replace(self.asking(name), checks=selection.checks[name], agent_profile=name)
+
+    def asking(self, name: str) -> GuardPointPolicy:
+        """This policy asking what it asks the profile ``name``'s agents, **with the tenant's
+        deterministic checks**: for scoring the profile's golden examples, which a profile's
+        tool list mustn't stop before the model. ``KeyError`` if there is none."""
+        selection = self.profile_selection
+        if selection is None or name not in selection.checks:
+            raise KeyError(name)
+        own = selection.rules.get(name)
+        if own is None:
+            return self
+        return replace(self, questions=own[0], rules=own[1])
+
+    @property
+    def rules_profile(self) -> str | None:
+        """The picked profile if it has rules of its own here: those whose agents are asked
+        something the tenant's other agents aren't."""
+        selection = self.profile_selection
+        if selection is None or self.agent_profile not in selection.rules:
+            return None
+        return self.agent_profile
+
+    @property
+    def profile_names(self) -> tuple[str, ...]:
+        selection = self.profile_selection
+        return () if selection is None else tuple(selection.checks)
 
     @property
     def floor_keys(self) -> frozenset[str]:
@@ -249,6 +327,28 @@ def _checks_of(compiled: CompiledPolicy, guard_point: str) -> GuardPointChecks:
     returns something without them (``checks_for``) has none."""
     checks_for = getattr(compiled, "checks_for", None)
     return NO_CHECKS if checks_for is None else checks_for(guard_point)
+
+
+def _selection_of(compiled: CompiledPolicy, guard_point: str) -> ProfileSelection | None:
+    """A compiled policy's agent profiles at one guard point, or None for none."""
+    section = getattr(compiled, "agent_profiles", None)
+    if section is None:
+        return None
+    found = getattr(compiled, "profile_guard_points", None) or {}
+    return ProfileSelection(
+        section.unlisted_agents,
+        MappingProxyType(dict(section.agents)),
+        MappingProxyType(
+            {name: compiled.checks_for(guard_point, name) for name in section.profiles}
+        ),
+        MappingProxyType(
+            {
+                name: (points[guard_point].questions, points[guard_point].rules)
+                for name, points in found.items()
+                if guard_point in points
+            }
+        ),
+    )
 
 
 def describe(exc: BaseException) -> str:
@@ -599,6 +699,7 @@ class PolicyCache:
                     records_days=compiled.audit.records_days,
                     packs=compiled.packs,
                     checks=_checks_of(compiled, name),
+                    profile_selection=_selection_of(compiled, name),
                     escalation_target=compiled.escalation.target,
                     escalation_url=compiled.escalation.url,
                     store_content=compiled.audit.store_content,

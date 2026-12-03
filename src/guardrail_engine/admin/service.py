@@ -401,25 +401,28 @@ class DraftService:
         return stored
 
 
-_TEMPLATE_MISMATCH_PATH = re.compile(r"\$\.rules\[(\d+)\]\.template_unedited")
+_TEMPLATE_MISMATCH_PATH = re.compile(
+    r"\$(?:\.agent_profiles\.profiles\.([a-z][a-z0-9_]*))?\.rules\[(\d+)\]\.template_unedited"
+)
 
 
-def _edited_template_rules(errors: Any) -> set[int]:
-    """The indexes of the rules with the complaint ``template_unedited: true`` on a rule that no
-    longer matches its template."""
-    found: set[int] = set()
+def _edited_template_rules(errors: Any) -> set[tuple[str | None, int]]:
+    """The rules with the complaint ``template_unedited: true`` on a rule that no longer
+    matches its template: each by its profile (M8-06; None: the tenant's) and index."""
+    found: set[tuple[str | None, int]] = set()
     for e in errors:
         match = _TEMPLATE_MISMATCH_PATH.fullmatch(e.path)
         if e.code != ErrorCode.TEMPLATE_MISMATCH or match is None:
             continue
-        found.add(int(match.group(1)))
+        found.add((match.group(1), int(match.group(2))))
     return found
 
 
-def _mark_edited(body: bytes, indexes: set[int]) -> bytes:
+def _mark_edited(body: bytes, rules: set[tuple[str | None, int]]) -> bytes:
     document = json.loads(body)
-    for i in indexes:
-        document["rules"][i]["template_unedited"] = False
+    for profile, i in rules:
+        owner = document if profile is None else document["agent_profiles"]["profiles"][profile]
+        owner["rules"][i]["template_unedited"] = False
     return json.dumps(document).encode()
 
 

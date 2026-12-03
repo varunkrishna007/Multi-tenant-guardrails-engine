@@ -3,6 +3,10 @@
 Both act on the tenant's **stored draft** and take the tenant only from the authorizer's
 decision scope, like every other handler.
 
+A draft with agent profiles (M8-06) also gets, from validate, what a publish would check about
+them (:mod:`guardrail_engine.admin.agent_profiles`), and a test may name a ``profile`` to judge
+its samples as that profile's agents are judged. Without one they get the tenant's policy.
+
 **Validate (M2-04)** re-runs the compiler on the stored draft against today's catalog (a floor
 or pack change since the write can invalidate a draft that was valid) and returns every error,
 or, for a valid draft, the compiled question preview per guard point and the cost figures: the
@@ -46,6 +50,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from guardrail_engine.admin.agent_profiles import AgentProfileChecks
 from guardrail_engine.admin.drafts import StoredDraft
 from guardrail_engine.admin.golden import GoldenSetNotFoundError, ScopedGoldenStores
 from guardrail_engine.admin.service import (
@@ -67,6 +72,7 @@ from guardrail_engine.policy.compiler import PolicyCompiler
 from guardrail_engine.policy.document import ParsedBundle, read_bundle
 from guardrail_engine.policy.errors import PolicyInvalidError
 from guardrail_engine.policy.json_document import parse_json_text
+from guardrail_engine.policy.profiles import all_rules
 from guardrail_engine.policy.schema import GUARD_POINTS
 from guardrail_engine.tenant_scope import TenantScope
 
@@ -81,7 +87,7 @@ TEST_CONCURRENCY = 4
 EXPECTED = ("allow", "escalate", "block")
 _SAMPLE_FIELDS = {"id", "content", "expected", "tool"}
 MAX_TOOL_CHARS = 128
-_REQUEST_FIELDS = {"guard_point", "samples", "golden_set", "offset"}
+_REQUEST_FIELDS = {"guard_point", "samples", "golden_set", "offset", "profile"}
 _GOLDEN_ID = re.compile(r"gs_[0-9a-f]{16}")
 
 
@@ -148,6 +154,12 @@ class ValidationReport:
     """M4-01: the threshold suggestions for the draft's tenant rules (from stored scores; nothing
     is sent to a model), with the targets, bundle hash, floor version and draft they were
     computed from. None when calibration isn't enabled, or the draft is invalid."""
+    agents: dict[str, Any] | None = None
+    """M8-06: for a valid draft with agent profiles, whether they would be the first, the
+    recent checks that named no agent, and the publish's warnings."""
+    profile_guard_points: dict[str, dict[str, GuardPointPreview]] = field(default_factory=dict)
+    """M8-06: for each profile with rules, the guard points where it has them, as its agents
+    would be asked."""
 
 
 def cost_usd(input_tokens: int) -> float:
@@ -191,6 +203,8 @@ class DraftTestReport:
     quarantined_not_sent: int = 0
     """Everything held back: the rows above plus golden rows the store held back as quarantined
     (those have no position here)."""
+    profile: str | None = None
+    """M8-06: the agent profile the samples were judged under."""
     golden: dict[str, Any] | None = None
     """For a golden-set run: ``set_id``, ``set_hash``, ``total`` at the guard point, ``offset``
     ``run``, and ``quarantined_not_sent`` (rows at that guard point held back)."""
@@ -213,8 +227,10 @@ class DraftTools:
         evaluator: DraftEvaluator | None = None,
         golden: ScopedGoldenStores | None = None,
         calibration: Any | None = None,
+        agent_profiles: AgentProfileChecks | None = None,
     ) -> None:
         self._calibration = calibration  # a CalibrationService (M4-01)
+        self._agent_profiles = agent_profiles
         self._golden = golden
         self._drafts = drafts
         self._tenants = tenants
@@ -232,6 +248,25 @@ class DraftTools:
             raise TenantUnavailableError()
         return draft, profile
 
+    def _preview(self, name: str, gp: Any, budget: int) -> GuardPointPreview:
+        return GuardPointPreview(
+            guard_point=name,
+            enabled=gp.enabled,
+            question_count=len(gp.questions),
+            question_budget=self._settings.question_budgets.for_guard_point(name),
+            questions=tuple(
+                _question_preview(key, gp.questions[key], gp.rules.get(key)) for key in gp.questions
+            ),
+            max_content_tokens=gp.max_content_tokens,
+            content_api_tokens=gp.content_api_tokens,
+            question_api_tokens=gp.question_api_tokens,
+            api_tokens=gp.api_tokens,
+            token_budget=budget,
+            within_budget=gp.content_api_tokens <= budget,
+            headroom_tokens=budget - gp.content_api_tokens,
+            est_cost_usd_per_check=cost_usd(gp.api_tokens),
+        )
+
     # ------------------------------------------------------------------ M2-04
 
     async def validate(self, decision: AuthzDecision) -> ValidationReport:
@@ -244,28 +279,24 @@ class DraftTools:
             return ValidationReport(
                 draft.etag.strip('"'), False, tuple(_convert(errors)), token_budget=budget
             )
+        agents = None
+        if self._agent_profiles is not None:
+            parsed, shape = read_bundle(draft.document)
+            assert parsed is not None and not shape  # validate() passed
+            if refused := await self._agent_profiles.registration_errors(scope, parsed):
+                return ValidationReport(
+                    draft.etag.strip('"'), False, tuple(refused), token_budget=budget
+                )
+            found = await self._agent_profiles.report(scope, parsed)
+            agents = None if found is None else found.as_dict()
         compiled = compiler.compile(draft.document, profile.attributes)
-        previews: dict[str, GuardPointPreview] = {}
-        for name, gp in compiled.guard_points.items():
-            budget_for = self._settings.question_budgets.for_guard_point(name)
-            previews[name] = GuardPointPreview(
-                guard_point=name,
-                enabled=gp.enabled,
-                question_count=len(gp.questions),
-                question_budget=budget_for,
-                questions=tuple(
-                    _question_preview(key, gp.questions[key], gp.rules.get(key))
-                    for key in gp.questions
-                ),
-                max_content_tokens=gp.max_content_tokens,
-                content_api_tokens=gp.content_api_tokens,
-                question_api_tokens=gp.question_api_tokens,
-                api_tokens=gp.api_tokens,
-                token_budget=budget,
-                within_budget=gp.content_api_tokens <= budget,
-                headroom_tokens=budget - gp.content_api_tokens,
-                est_cost_usd_per_check=cost_usd(gp.api_tokens),
-            )
+        previews = {
+            name: self._preview(name, gp, budget) for name, gp in compiled.guard_points.items()
+        }
+        of_profiles = {
+            owner: {name: self._preview(name, gp, budget) for name, gp in points.items()}
+            for owner, points in (compiled.profile_guard_points or {}).items()
+        }
         suggestions = None
         if self._calibration is not None:
             parsed, shape = read_bundle(draft.document)
@@ -273,14 +304,15 @@ class DraftTools:
                 report = await self._calibration.suggestions_for(scope, draft, parsed, profile)
                 suggestions = report.as_dict()
         return ValidationReport(
-            draft.etag.strip('"'), True, (), previews, token_budget=budget, calibration=suggestions
-        )
+            draft.etag.strip('"'), True, (), previews, token_budget=budget,
+            calibration=suggestions, agents=agents, profile_guard_points=of_profiles,
+        )  # fmt: skip
 
     # ------------------------------------------------------------------ M2-05
 
     async def test(self, decision: AuthzDecision, body: bytes) -> DraftTestReport:
         scope = _scope_of(decision, TEST_DRAFT)
-        guard_point, samples, golden_set, offset = _parse_request(body)
+        guard_point, samples, golden_set, offset, agent_profile = _parse_request(body)
         if golden_set is not None and self._golden is None:
             raise DraftInvalidError(
                 [DraftError("test.golden_set_unavailable", "$.golden_set", "not enabled")]
@@ -346,6 +378,12 @@ class DraftTools:
                     )
                 ]
             )
+        if agent_profile is not None:
+            if agent_profile not in policy.profile_names:
+                raise DraftInvalidError(
+                    [DraftError("test.profile", "$.profile", "not an agent profile of the draft")]
+                )
+            policy = policy.with_profile(agent_profile)
         if scope.tenant_id in self._running:
             raise DraftTestInProgressError()
         self._running.add(scope.tenant_id)
@@ -363,6 +401,7 @@ class DraftTools:
             est_cost_usd=cost_usd(tokens),
             calls_without_usage=sum(r.model_called and r.input_tokens is None for r in results),
             golden=golden_info,
+            profile=agent_profile,
             held_back=tuple(held),
             quarantined_not_sent=held_by_flag + len(held),
         )
@@ -430,7 +469,7 @@ def floor_derived_keys(catalog: Catalog, parsed: ParsedBundle) -> frozenset[str]
         for rule in floor.rules:
             floor_texts.update(_question_texts(rule.question))
     derived = set()
-    for rule in parsed.bundle.rules:
+    for rule, _ in all_rules(parsed.bundle):  # a profile's rules too (M8-06)
         texts = {
             _normalise(t)
             for t in (rule.question, rule.true_description, rule.false_description)
@@ -491,10 +530,13 @@ def _question_preview(key: str, question: Any, rule: Any) -> dict[str, Any]:
     return preview
 
 
-def _parse_request(body: bytes) -> tuple[str, list[dict[str, Any]], str | None, int]:
+def _parse_request(
+    body: bytes,
+) -> tuple[str, list[dict[str, Any]], str | None, int, str | None]:
     """The test request, strictly: a JSON object with ``guard_point`` and either ``samples`` or
-    ``golden_set`` (with an optional ``offset``). Every problem is reported together. Returns
-    ``(guard_point, samples, golden_set, offset)``; ``samples`` is empty for a golden-set run."""
+    ``golden_set`` (with an optional ``offset``), and optionally an agent ``profile``. Every
+    problem is reported together. Returns ``(guard_point, samples, golden_set, offset,
+    profile)``; ``samples`` is empty for a golden-set run."""
     doc, problems = parse_json_text(body)
     if problems:
         raise DraftInvalidError(_convert(problems))
@@ -510,6 +552,9 @@ def _parse_request(body: bytes) -> tuple[str, list[dict[str, Any]], str | None, 
     guard_point = doc.get("guard_point")
     if guard_point not in GUARD_POINTS:
         bad("guard_point", "$.guard_point", f"one of {', '.join(GUARD_POINTS)}")
+    agent_profile = doc.get("profile")
+    if "profile" in doc and not isinstance(agent_profile, str):
+        bad("profile", "$.profile", "an agent profile's name")
     golden_set = doc.get("golden_set")
     offset = doc.get("offset", 0)
     if golden_set is not None:
@@ -521,7 +566,7 @@ def _parse_request(body: bytes) -> tuple[str, list[dict[str, Any]], str | None, 
             bad("offset", "$.offset", "a whole number, 0 or more")
         if errors:
             raise DraftInvalidError(errors)
-        return guard_point, [], golden_set, offset
+        return guard_point, [], golden_set, offset, agent_profile
     if "offset" in doc:
         bad("offset", "$.offset", "offset goes with golden_set")
     raw = doc.get("samples")
@@ -556,4 +601,4 @@ def _parse_request(body: bytes) -> tuple[str, list[dict[str, Any]], str | None, 
             samples.append(s)
     if errors:
         raise DraftInvalidError(errors)
-    return guard_point, samples, None, 0
+    return guard_point, samples, None, 0, agent_profile

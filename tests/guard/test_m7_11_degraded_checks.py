@@ -52,7 +52,7 @@ async def test_the_audit_record_says_degraded_and_is_schema_7():
         assert env.audit.records[-1].degraded is False  # the failure that opened it
         await env.check(ALPHA, "output", TEXT)
         record = env.audit.records[-1]
-        assert record.degraded is True and record.schema_version == AUDIT_RECORD_SCHEMA_VERSION == 7
+        assert record.degraded is True and record.schema_version == AUDIT_RECORD_SCHEMA_VERSION >= 8
         assert record.failure_reason == REASON_PROVIDER_DEGRADED
 
 

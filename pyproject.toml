@@ -21,6 +21,15 @@ dependencies = [
 service = [
     "uvicorn==0.54.0",
 ]
+# The store that several copies of the guard service share (M7-10 step 5): a Redis-compatible
+# server such as Valkey. Only needed when more than one copy serves checks.
+shared = [
+    "redis==7.4.1",
+]
+# The MCP server (python -m guardrail_engine.mcp_server). Pinned: the official MCP Python SDK.
+mcp = [
+    "mcp==2.3.0",
+]
 
 [dependency-groups]
 dev = [

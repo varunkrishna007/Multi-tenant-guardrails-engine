@@ -15,6 +15,7 @@ from offboarding_env import OPS, T0, _no_sleep
 from guardrail_engine.admin.calibration_store import InMemoryCalibrationStore
 from guardrail_engine.admin.drafts import InMemoryDraftStore
 from guardrail_engine.admin.golden import InMemoryGoldenStore
+from guardrail_engine.admin.known_payees import InMemoryKnownPayeeStore
 from guardrail_engine.admin.lifecycle import InMemoryLifecycleStore
 from guardrail_engine.admin.tool_registry import InMemoryToolStore
 from guardrail_engine.audit.store import InMemoryDecisionRecords
@@ -25,10 +26,12 @@ from guardrail_engine.delivery.usage import InMemoryUsageStore
 from guardrail_engine.directory import InMemoryDirectoryStore, InMemoryEventBus, TenantProvisioner
 from guardrail_engine.escalation import InMemoryEscalationStore
 from guardrail_engine.guard.shadow import InMemoryShadowStats, Tally
+from guardrail_engine.issuer.memory import InMemoryRunStore
 from guardrail_engine.nightly.model import NightlyResult
 from guardrail_engine.nightly.store import InMemoryNightlyResults
 from guardrail_engine.offboarding import InMemoryOffboardingStore, OffboardingJob
 from guardrail_engine.offboarding.model import OFFBOARD_TABLES
+from guardrail_engine.registrar.memory import InMemoryRegistrarStore
 from guardrail_engine.retention import InMemoryDecisionStore
 
 GONE, KEPT = "t_gone", "t_kept"
@@ -49,14 +52,26 @@ class World:
         self.escalations = InMemoryEscalationStore()
         self.stored_content = InMemoryStoredContent()
         self.nightly = InMemoryNightlyResults()
+        self.agents = InMemoryRegistrarStore()
+        self.runs = InMemoryRunStore()
+        self.known_payees = InMemoryKnownPayeeStore()
         self.holders = [
             self.retention_records, self.records, self.drafts, self.golden, self.lifecycle,
             self.tools, self.calibration, self.usage, self.shadow, self.outbox, self.escalations,
             self.stored_content,
             self.nightly,
+            self.agents,
+            self.runs,
+            self.known_payees,
         ]  # fmt: skip
 
     async def seed(self, t: str) -> None:
+        for agent in ("ag_a", "ag_b"):
+            self.agents._names[(t, agent)] = "claims assistant"
+        self.agents._changes[(t, "agc_1")] = object()
+        self.known_payees._rows[(t, "kp_1")] = object()  # type: ignore[assignment]
+        for handle in ("one", "two"):
+            self.runs._runs[(t, handle)] = object()  # type: ignore[assignment]
         await self.retention_records.append(make_record(t))
         await self.retention_records.append(make_record(t))
         await self.records.append_many([make_record(t), make_record(t), make_record(t)])

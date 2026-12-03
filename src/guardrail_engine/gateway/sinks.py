@@ -41,10 +41,21 @@ ALERT_PROVIDER_DEGRADED = "decision_provider_degraded"
 rate over half of the recent calls), or a platform operator holds it degraded. Every check on
 the key now fails at once as ``provider_degraded`` (B1: the floor blocks) until a probe is
 answered or the operator lifts it. A page; ``reason`` is ``consecutive_failures``,
-``failure_rate`` or ``operator``. Per process: each replica raises its own."""
+``failure_rate`` or ``operator``. Each copy that finds the outage itself raises its own; a copy
+that takes over another's open breaker from the shared store raises none; an operator's hold
+raises one on each copy that applies it."""
 ALERT_PROVIDER_RECOVERED = "decision_provider_recovered"
 """M7-11: the provider answers again (a probe was answered), or the operator lifted the hold.
 A warning; ``reason`` is ``probe`` or ``operator``."""
+ALERT_SHARED_STORE_DOWN = "shared_store_down"
+"""M7-10 step 5: this copy can't use the shared store (it failed or answers slowly). Its project
+limits are its own counts, so *n* copies may together send up to *n* times them; it allows its
+part of every tenant share; it refuses no repeat, sends nothing refused to a person, and goes by
+its own provider health. A page: each copy raises its own. ``reason`` is ``slow`` or the error's
+type name."""
+ALERT_SHARED_STORE_BACK = "shared_store_back"
+"""M7-10 step 5: the shared store answers this copy again. A warning. What the copy used while it
+was down is not added to the store."""
 ALERT_USAGE_UNKNOWN = "decision_usage_unknown"
 """An answered call had no usable ``usage`` block, so its tokens could not be metered."""
 ALERT_CANCEL_IGNORED = "decision_cancel_ignored"
@@ -116,6 +127,12 @@ ALERT_REFUSAL_ESCALATIONS_CAPPED = "refusal_escalations_capped"
 (``guard.refusal_escalation_cap`` in ``guard.refusal_escalation_window_s``); further refusals are
 blocks until the window passes. A warning, at most one per tenant per window. A flood of refused
 texts, or a cap set too low for the traffic."""
+ALERT_RUN_RECORD_RESET = "run_record_reset"
+"""M6-04 step 5: the record of the end users' windows began again (the run store restarted or
+failed over, with reason ``store``, or the end-user key was changed or rolled back, with reason
+``end_user_key``). **From then on every tenant with a limit for each end user holds its money
+calls under it for one window**, until the record is whole. A warning, once for each change a
+copy sees, and once by a copy that has just started."""
 ALERT_STORED_CONTENT_DROPPED = "stored_content_dropped"
 """M5-03: stored content (R3 class C) was dropped before it was written (the write-behind queue was
 full, the database refused it repeatedly, or it was still queued at shutdown). The checks were

@@ -667,11 +667,14 @@ async def test_a_writer_that_has_not_read_the_file_yet_cannot_overshoot_the_cap(
 
 async def test_the_near_the_cap_alert_counts_what_other_processes_wrote(sink, audit_dir):
     alerts = RecordingAlertSink()
-    other = decision_spill_at(audit_dir / SPILL_FILE_NAME, max_bytes=5_000)
+    other = decision_spill_at(audit_dir / SPILL_FILE_NAME, max_bytes=1_000_000)
     record = make_record(REGULATED, NOW)
     for _ in range(3):
         other.append(record, 395, ())
-    spill = decision_spill_at(audit_dir / SPILL_FILE_NAME, max_bytes=5_000)
+    # Room for four lines of this record's size and a little more: three are under 80% of it,
+    # four are over.
+    cap = int((audit_dir / SPILL_FILE_NAME).stat().st_size / 3 * 4 / 0.9)
+    spill = decision_spill_at(audit_dir / SPILL_FILE_NAME, max_bytes=cap)
     w = writer_of(sink, spill, alerts=alerts, alert_interval_s=0.0)
     await fill_and_overflow(w, REGULATED, 1)  # its own spill: one line, 80% of the cap reached
     await w._alert()

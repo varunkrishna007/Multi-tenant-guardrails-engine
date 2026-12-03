@@ -86,6 +86,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import secrets
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -94,6 +95,8 @@ from pathlib import Path
 from typing import Any
 
 from guardrail_engine.admin import DraftService, InMemoryDraftStore, ScopedDraftStores
+from guardrail_engine.admin.agent_profiles import AgentProfileChecks, label_profile
+from guardrail_engine.admin.agents import AgentService
 from guardrail_engine.admin.approval_service import ApprovalService
 from guardrail_engine.admin.approvals import InMemoryApprovalStore, ScopedApprovalStores
 from guardrail_engine.admin.calibration import CalibrationService
@@ -121,6 +124,11 @@ from guardrail_engine.admin.floors import (
     PlatformStore,
 )
 from guardrail_engine.admin.golden import GoldenService, InMemoryGoldenStore, ScopedGoldenStores
+from guardrail_engine.admin.known_payees import (
+    InMemoryKnownPayeeStore,
+    KnownPayeeService,
+    ScopedKnownPayeeStores,
+)
 from guardrail_engine.admin.lifecycle import (
     GuardrailPublished,
     InMemoryLifecycleStore,
@@ -134,6 +142,7 @@ from guardrail_engine.admin.provider_health import ProviderHealthService
 from guardrail_engine.admin.publish import PublishService
 from guardrail_engine.admin.repin_service import RepinService
 from guardrail_engine.admin.rollout import LifecycleCandidates, RolloutService
+from guardrail_engine.admin.run_store import RunStoreService
 from guardrail_engine.admin.tiers import TierService
 from guardrail_engine.admin.tool_registry import (
     SCREEN_RULES,
@@ -188,11 +197,19 @@ from guardrail_engine.gateway.token_rate import (
 )
 from guardrail_engine.guard.audit import AuditSink
 from guardrail_engine.guard.context import ContextVerifier
+from guardrail_engine.guard.known_payees import CachedKnownPayees
 from guardrail_engine.guard.pii import PiiDetector
 from guardrail_engine.guard.refusal import RefusalConfig
 from guardrail_engine.guard.render import NonceSource, new_nonce
 from guardrail_engine.guard.repeat import RepeatConfig
 from guardrail_engine.guard.request import CheckContext
+from guardrail_engine.guard.run_ledger import (
+    MIN_PAYEE_KEY_BYTES,
+    InMemoryRunStateStore,
+    RunLease,
+    RunLedger,
+    RunStateStore,
+)
 from guardrail_engine.guard.service import GuardConfig, GuardService, ProjectBackend
 from guardrail_engine.guard.shadow import InMemoryShadowStats
 from guardrail_engine.guard.signed_context import (
@@ -222,9 +239,14 @@ from guardrail_engine.policy.catalog import (
 from guardrail_engine.policy.compiler import PolicyCompiler
 from guardrail_engine.policy.document import parse_bundle
 from guardrail_engine.policy.floor_loader import FloorFileError
+from guardrail_engine.policy.loosening import loosening_changes
 from guardrail_engine.policy.schema import GUARD_POINTS
 from guardrail_engine.policy.template_loader import TemplateFileError
 from guardrail_engine.projects import DedicatedProjects
+from guardrail_engine.registrar.memory import InMemoryRegistrarStore
+from guardrail_engine.registrar.model import ClientAuthority, RegistrarStore
+from guardrail_engine.shared.link import StoreLink
+from guardrail_engine.shared.stores import SharedBackend, SharedState, shared_state
 from guardrail_engine.store.memory import InMemoryPolicyStore, MemoryCatalogReferences
 from guardrail_engine.store.port import AlertHook, ScopedPolicyStores
 from guardrail_engine.telemetry.adapters.otel import OtelTelemetry, connection_reuse_hook
@@ -236,13 +258,21 @@ logger = logging.getLogger(__name__)
 
 API_KEY_ENV = "GEMINI_API_KEY"
 """The only place the Gemini API key is read from."""
+SHARED_STORE_URL_ENV = "GUARDRAIL_SHARED_STORE_URL"
+"""The shared store's URL (M7-10 step 5), which holds its password."""
+RUN_PAYEE_KEY_ENV = "GUARDRAIL_RUN_PAYEE_KEY"
+"""The deployment's secret for hashing the payees a run keeps (M6-04), at least 32 bytes. Needed
+with ``run_limits.store = "shared"``, and **the same for every copy**. A memory run store makes
+its own, which lasts as long as its runs do."""
+SHARED_STORE_START_ATTEMPTS = 5
+SHARED_STORE_START_DELAY_S = 0.5
 PG_DSN_ENV = "GUARDRAIL_PG_DSN"
+"""Where the Postgres DSN is read from for ``store.kind = "postgres"``. It may carry a
+password, so it is treated like the key: never a setting, never logged."""
 PG_OPERATOR_DSN_ENV = "GUARDRAIL_PG_OPERATOR_DSN"
 """Optional: the DSN of the platform operator's database role. It builds the pool the stores use
 for an allowed cross-tenant operator access (an operator scope); without it such a request is
 refused with 503 ``operator_unavailable``. Never used for anything else."""
-"""Where the Postgres DSN is read from for ``store.kind = "postgres"``. It may carry a
-password, so it is treated like the key: never a setting, never logged."""
 INJECTED_MODEL_KEY_ID = "injected-model"
 """``key_id`` when a ``DecisionModel`` is passed in and no ``key_id`` is given."""
 
@@ -374,6 +404,10 @@ class Engine:
         store_kind: str,
         test_overrides: tuple[str, ...] = (),
         background_close: _CloseStep | None = None,
+        shared: SharedState | None = None,
+        shared_close: _CloseStep | None = None,
+        run_ledger: RunLedger | None = None,
+        run_lease_close: _CloseStep | None = None,
         signed_context_mode: str = "v2",
         authenticator: Authenticator | None = None,
         authorizer: Authorizer | None = None,
@@ -397,19 +431,34 @@ class Engine:
         floor_service: FloorService | None = None,
         repin_service: RepinService | None = None,
         publish_service: PublishService | None = None,
+        lifecycle_store: ScopedLifecycleStores | None = None,
         publish_bus: PublishBus | None = None,
         approval_service: ApprovalService | None = None,
         tier_service: TierService | None = None,
         provider_health_service: ProviderHealthService | None = None,
+        agent_service: AgentService | None = None,
+        known_payee_service: KnownPayeeService | None = None,
+        run_store_service: RunStoreService | None = None,
     ) -> None:
         self.settings = settings
+        self.run_store_service = run_store_service
+        """``…/run-store`` (M6-04 step 5): when a tenant's end-user windows are whole again.
+        Built where a run store is declared."""
+        self.known_payee_service = known_payee_service
+        """``…/known-payees`` (M6-04 step 4): the tenant's list of payees that count as named.
+        Built when there is a store for it; without ``GUARDRAIL_RUN_PAYEE_KEY`` it answers
+        ``503`` to every write."""
         self.provider_health_service = provider_health_service
         """``GET`` and ``PUT /v1/platform/provider/degraded`` (M7-11): an operator's hold on
         the gateways' provider-health breaker. Built when there is a platform store."""
+        self.agent_service = agent_service
+        """Registering a tenant's agents (M8-04 step 5), when an authorization server's client
+        management was passed."""
         self.tier_service = tier_service
         """``PUT /v1/tenants/{tid}/guardrails/tier``: a platform operator sets a tenant's tier
         (M5-01). Built when ``build_engine`` is given the directory's write store."""
         self.publish_service = publish_service
+        self._lifecycle_store = lifecycle_store
         self.approval_service = approval_service
         """Two-person approval's request and approve (M5-02)."""
         self.publish_bus = publish_bus
@@ -480,6 +529,12 @@ class Engine:
         self._store_close = store_close
         self._operator_close = operator_close
         self._bus_close = bus_close
+        self.shared = shared
+        """What this copy shares with the others (M7-10 step 5), or None."""
+        self._shared_close = shared_close
+        self._run_lease_close = run_lease_close
+        self.run_ledger = run_ledger
+        """M6-04: the run ledger, or None when no run store is declared."""
         self._store_kind = store_kind
         self._background_close = background_close
         self._accepting = True
@@ -613,6 +668,9 @@ class Engine:
             metrics=self.metrics_service,
             tiers=self.tier_service,
             provider_health=self.provider_health_service,
+            agents=self.agent_service,
+            known_payees=self.known_payee_service,
+            run_store=self.run_store_service,
         )
 
     @property
@@ -766,7 +824,15 @@ class Engine:
             if previous_version is None
             else await store.get_version(tenant_id, previous_version)
         )
-        await store.put_version(tenant_id, parsed, bundle_hash=compiled.bundle_hash)
+        # M8-06: a version is stored under the lock a publish takes, so a key change reads it
+        # or has finished before it
+        lifecycle = self._lifecycle_store
+        async with (
+            contextlib.nullcontext()
+            if lifecycle is None
+            else lifecycle.scoped(issue_scope(tenant_id)).exclusive(tenant_id)
+        ):
+            await store.put_version(tenant_id, parsed, bundle_hash=compiled.bundle_hash)
         event = BootstrapPublishEvent(
             environment=environment,
             tenant_id=tenant_id,
@@ -776,6 +842,9 @@ class Engine:
             previous_bundle_hash=None if previous is None else previous.bundle_hash,
             activate=activate,
             diff=bundle_diff({} if previous is None else previous.document, parsed.document),
+            loosening=loosening_changes(
+                None if previous is None else previous.document, parsed.document
+            ),
             at=datetime.now(UTC),
             test_overrides=self.test_overrides,
         )
@@ -853,6 +922,13 @@ class Engine:
         await guard_close.run(
             self.settings.gateway.close_timeout_s + bounds.resource_close_timeout_s
         )
+        # 3a-. The run store's lease (M6-04), once nothing writes a run any more, and before
+        # the pool its connection comes from is closed.
+        if self._run_lease_close is not None:
+            await self._run_lease_close.run(bounds.resource_close_timeout_s)
+        # 3a0. The shared store, once nothing settles a call any more.
+        if self._shared_close is not None:
+            await self._shared_close.run(bounds.resource_close_timeout_s)
         # 3a. Decision records still queued are written (bounded); the rest are counted.
         if self.decision_writer is not None:
             try:
@@ -938,6 +1014,10 @@ async def build_engine(
     draft_store: ScopedDraftStores | None = None,
     golden_store: ScopedGoldenStores | None = None,
     escalation_store: ScopedEscalationStores | None = None,
+    client_authority: ClientAuthority | None = None,
+    registrar_store: RegistrarStore | None = None,
+    run_state_store: RunStateStore | None = None,
+    run_lease: RunLease | None = None,
     escalation_outbox: OutboxStore | None = None,
     escalation_alerts: AlertSink | None = None,
     calibration_store: ScopedCalibrationStores | None = None,
@@ -952,6 +1032,7 @@ async def build_engine(
     notifier: Notifier | None = None,
     lifecycle_store: ScopedLifecycleStores | None = None,
     approval_store: ScopedApprovalStores | None = None,
+    known_payee_store: ScopedKnownPayeeStores | None = None,
     publish_bus: PublishBus | None = None,
     pg_operator_pool: Any | None = None,
     tenants: TenantDirectory | None = None,
@@ -972,6 +1053,7 @@ async def build_engine(
     pii_detector: PiiDetector | None = None,
     nonce_source: NonceSource | None = None,
     rate_store: TokenRateStore | None = None,
+    shared_backend: SharedBackend | None = None,
     project_models: Mapping[str, DecisionModel] | None = None,
     directory_store: TenantDirectoryStore | None = None,
     directory_bus: EventBus | None = None,
@@ -1052,6 +1134,28 @@ async def build_engine(
       The default is a private in-process store. Ignored when the limiter is off
       (``settings.effective_token_rate()`` is None).
 
+    * **More than one copy** (``settings.serving_copies``, M7-10 step 5): with
+      ``settings.shared_store.kind = "redis"`` the engine connects to the store at
+      ``GUARDRAIL_SHARED_STORE_URL`` (the ``shared`` extra; it must answer at start) and keeps
+      there the projects' buckets and counters, the tenants' shares, the repeat counts, the
+      refusal-escalation cap and the provider-health breaker with the operator's hold;
+      :mod:`guardrail_engine.shared` says what happens while it is down. ``shared_backend`` is
+      a store to use instead (a test's fake). It can't be given together with ``rate_store``.
+      More than one copy without either stops startup, as does ``store.kind = "memory"``,
+      which would give each copy its own policies. Everything that builds an engine and calls
+      the provider on the same projects (the Admin API's test runs too) uses the same store.
+
+    * ``client_authority``: the authorization server's client management (M8-04 step 5,
+      :class:`~guardrail_engine.registrar.model.ClientAuthority`). With it the Admin API has the
+      routes by which a tenant's administrators register and cut off their agents; without it
+      there are none. **The engine has no adapter for any authorization server.**
+      ``registrar_store`` is where the agents are kept: default, the registry in the engine's
+      own Postgres store, or in memory with the memory store. **It has to be in the policy
+      store's own database** (M8-06): a ``PostgresRegistrarStore`` on the very pool (and
+      operator pool) of the Postgres store, or an ``InMemoryRegistrarStore`` with the
+      in-memory stores. Anything else stops the engine from starting, since a key change and a
+      publish must take one lock.
+
     * ``project_models``: a ``DecisionModel`` per dedicated Gemini project (M5-06), by label,
       used instead of building the adapter from the project's ``key_env`` (as ``model`` is for
       the shared pool): no key, no network. Every dedicated project in ``settings.projects``
@@ -1096,6 +1200,7 @@ async def build_engine(
             api_key = ApiKey(raw_key)
         del raw_key
     project_keys = _project_keys(settings, project_models, model, problems)
+    shared_url = _shared_store_url(settings, store, shared_backend, rate_store, problems)
     dsn: str | None = None
     operator_dsn: str | None = None
     if store is None:
@@ -1218,6 +1323,14 @@ async def build_engine(
                 "pattern is scanned for",
                 settings.environment,
             )
+    payee_key = _run_limit_checks(
+        settings,
+        problems,
+        shares=shared_backend is not None or settings.shared_store.kind == "redis",
+        own_store=store is not None,
+        run_lease=run_lease,
+        run_state_store=run_state_store,
+    )
     release_records = _release_records(settings, catalog, problems)
     if problems:
         raise SettingsError(problems)
@@ -1231,11 +1344,22 @@ async def build_engine(
         # other class A events.
         authz_audit = AppendOnlyFileAuthzAudit(admin_audit)
 
+    # M6-04: whether runs are kept is derived, never read from the platform section: a new
+    # version with a limit that judges a run is refused without it.
+    platform = settings.platform.model_copy(
+        update={"run_state_declared": settings.run_limits.store is not None}
+    )
+    settings = settings.model_copy(update={"platform": platform})
+
     # ---- build; on any failure close what was opened
     timeout_s = settings.shutdown.resource_close_timeout_s
     store_close: _CloseStep | None = None
     operator_close: _CloseStep | None = None
     bus_close: _CloseStep | None = None
+    shared: SharedState | None = None
+    shared_close: _CloseStep | None = None
+    run_ledger: RunLedger | None = None
+    run_lease_close: _CloseStep | None = None
     model_close: _CloseStep | None = _CloseStep.of("model and HTTP client", model)
     refresher: KeysetRefresher | None = None
     background_close: _CloseStep | None = None
@@ -1247,6 +1371,24 @@ async def build_engine(
             )
             background_close = _CloseStep.of("keyset refresher", refresher)
         signed_context_mode = _signed_context_mode(verifier)
+        repeat_config = RepeatConfig(
+            threshold=settings.guard.repeat_threshold,
+            window_s=settings.guard.repeat_window_s,
+            guard_points=frozenset(settings.guard.repeat_guard_points),
+        )
+        refusal_config = RefusalConfig(
+            cap=settings.guard.refusal_escalation_cap,
+            window_s=settings.guard.refusal_escalation_window_s,
+        )
+        if shared_backend is None and shared_url is not None:
+            shared_backend = _connect_shared_store(
+                shared_url, settings, repeat_config, refusal_config
+            )
+        if shared_backend is not None:
+            if shared_backend.aclose is not None:
+                shared_close = _CloseStep("shared store", shared_backend.aclose)
+            await _check_shared_store(shared_backend)
+            shared = _shared_state(shared_backend, settings)
         store_given = store is not None
         built_store_kind = None
         if store is not None:
@@ -1285,7 +1427,7 @@ async def build_engine(
                 client=http_client,
                 # Coupled (M1-10, M1-11): the pool keeps one idle connection per call the
                 # gateway lets be in flight on the key. Never configured separately.
-                max_in_flight=settings.gateway.max_in_flight_per_key,
+                max_in_flight=settings.effective_gateway().max_in_flight_per_key,
                 on_call=hooks,
             )
             model_close = _CloseStep.of("model and HTTP client", model)
@@ -1307,7 +1449,7 @@ async def build_engine(
                         keepalive_expiry_s=settings.gemini.keepalive_expiry_s,
                     ),
                     client=http_client,
-                    max_in_flight=settings.gateway.max_in_flight_per_key,
+                    max_in_flight=settings.effective_gateway().max_in_flight_per_key,
                     on_call=hooks,
                 )
                 project_key_id = project_key.fingerprint()
@@ -1370,6 +1512,37 @@ async def build_engine(
                 ),
                 alerts=alerts,
             )
+        list_key = payee_key or _configured_payee_key()
+        known_cache: CachedKnownPayees | None = None
+        if known_payee_store is None:
+            if built_store_kind == "memory" or (store_given and settings.environment == "test"):
+                known_payee_store = InMemoryKnownPayeeStore()
+            elif built_store_kind == "postgres":
+                known_payee_store = _postgres_known_payees(pg_pool, pg_operator_pool)
+        if known_payee_store is not None and list_key is not None:
+            known_cache = CachedKnownPayees(_ListSource(known_payee_store), list_key)
+        if settings.run_limits.store is not None:  # M6-04
+            runs: RunStateStore
+            if settings.run_limits.store == "shared":
+                assert shared is not None and shared.runs is not None
+                runs = shared.runs
+            else:
+                lease = run_lease
+                if lease is None and built_store_kind == "postgres":
+                    lease = _postgres_run_lease(pg_pool)
+                runs = run_state_store or InMemoryRunStateStore(lease=lease)
+                if lease is not None:
+                    run_lease_close = _CloseStep("run store lease", lease.close)
+                if isinstance(runs, InMemoryRunStateStore):
+                    await runs.start()  # not held yet: money calls are held until it is
+            limits = settings.run_limits
+            run_ledger = RunLedger(
+                runs,
+                payee_key=list_key or secrets.token_bytes(32),
+                lifetime_s=limits.lifetime_s,
+                max_runs_per_tenant=limits.max_runs_per_tenant,
+                max_calls_per_run=limits.max_calls_per_run,
+            )
         guard = GuardService(
             model=model,
             key_id=key_id,
@@ -1386,16 +1559,13 @@ async def build_engine(
                 # M3-10, M3-07: the project's token-rate and quota settings ride on the
                 # gateway's config.
                 gateway=settings.effective_gateway(),
-                repeat=RepeatConfig(
-                    threshold=settings.guard.repeat_threshold,
-                    window_s=settings.guard.repeat_window_s,
-                    guard_points=frozenset(settings.guard.repeat_guard_points),
-                ),
-                refusal=RefusalConfig(
-                    cap=settings.guard.refusal_escalation_cap,
-                    window_s=settings.guard.refusal_escalation_window_s,
-                ),
+                repeat=repeat_config,
+                refusal=refusal_config,
             ),
+            repeat_store=None if shared is None else shared.repeats,
+            refusal_store=None if shared is None else shared.refusals,
+            run_ledger=run_ledger,
+            known_payees=known_cache if settings.run_limits.store is not None else None,
             meter=meter,
             alerts=alerts,
             pii_detector=pii_detector,
@@ -1497,6 +1667,66 @@ async def build_engine(
         # The audit actor is "<issuer>#<subject>": outside test, a principal with no
         # issuer is refused by the authorizer and by the services.
         require_issuer = settings.environment != "test"
+        agent_service = None
+        if client_authority is not None:
+            if registrar_store is None:
+                if built_store_kind == "postgres":
+                    registrar_store = _postgres_registrar(pg_pool, pg_operator_pool)
+                elif built_store_kind == "memory" or settings.environment == "test":
+                    registrar_store = InMemoryRegistrarStore()
+                else:
+                    raise EngineStartError(
+                        "client_authority: pass registrar_store too; with a policy store of "
+                        "your own the engine can't tell where the agent registry is"
+                    )
+            # M8-06, in memory: a key change reads the stored versions, and a publish's
+            # approval reads the registry. On Postgres each reads the other's tables itself.
+            if isinstance(lifecycle_store, InMemoryLifecycleStore):
+                if isinstance(registrar_store, InMemoryRegistrarStore):
+                    registrar_store.versions = lifecycle_store
+                lifecycle_store.agents = registrar_store
+            if lifecycle_store is not None:
+                shares = getattr(registrar_store, "shares_publish_lock", None)
+                if shares is None or not shares(lifecycle_store):
+                    raise EngineStartError(
+                        "registrar_store: the agent registry must be in the policy store's own "
+                        "database, so that a key change and a publish take one lock (M8-06). "
+                        "With Postgres, give PostgresRegistrarStore the policy store's pool "
+                        "(and operator pool); in memory, use InMemoryRegistrarStore with the "
+                        "in-memory stores"
+                    )
+            agent_service = AgentService(
+                registrar_store, client_authority, directory, require_issuer=require_issuer,
+                lifecycle=lifecycle_store,
+            )  # fmt: skip
+        known_payee_service = (
+            None
+            if known_payee_store is None
+            else KnownPayeeService(
+                known_payee_store, directory, payee_key=list_key, require_issuer=require_issuer,
+                on_change=None if known_cache is None else known_cache.forget,
+            )
+        )  # fmt: skip
+        run_store_service = (
+            None
+            if run_ledger is None
+            else RunStoreService(
+                store,
+                record_since=run_ledger.record_since,
+                key_since=_postgres_key_since(pg_pool) if built_store_kind == "postgres" else None,
+            )
+        )
+        # M8-06: the publish counts the records the Guard Service writes, and knows the
+        # tenant's agents where there is a registrar
+        profile_checks = (
+            None
+            if lifecycle_store is None
+            else AgentProfileChecks(
+                lifecycle_store,
+                records=decision_records,
+                registry=None if agent_service is None else registrar_store,
+            )
+        )
         # M5-02: two-person approval needs the drafts (an edit cancels it), the lifecycle (it is
         # consumed with the publish that uses it) and the approval store. Admin notifications go
         # to the real alert sink.
@@ -1505,7 +1735,7 @@ async def build_engine(
             if draft_store is None or lifecycle_store is None or approval_store is None
             else ApprovalService(
                 approval_store, draft_store, lifecycle_store, directory,
-                alerts=alerts, require_issuer=require_issuer,
+                alerts=alerts, require_issuer=require_issuer, agent_profiles=profile_checks,
             )
         )  # fmt: skip
         draft_service = (
@@ -1541,7 +1771,15 @@ async def build_engine(
             guard.attach_escalations(escalation_router)
             if golden_service is not None:
                 escalation_service = EscalationService(
-                    escalation_store, golden_service, require_issuer=require_issuer
+                    escalation_store,
+                    golden_service,
+                    require_issuer=require_issuer,
+                    # M6-04: a person's decision settles what the call reserved in its run
+                    run_report=None if run_ledger is None else run_ledger.resolve,
+                    # M8-06: the label goes to the judging profile's golden sets
+                    label_profile=None
+                    if lifecycle_store is None
+                    else _label_profile_of(lifecycle_store),
                 )
         catalog_service = (
             None
@@ -1600,6 +1838,7 @@ async def build_engine(
                 bus=publish_bus,
                 require_issuer=require_issuer,
                 approvals=approval_service,
+                agent_profiles=profile_checks,
             )
         )  # fmt: skip
         tool_service = None
@@ -1680,17 +1919,30 @@ async def build_engine(
             else DraftTools(
                 draft_store, directory, catalog, settings.platform, draft_evaluator,
                 golden=golden_store, calibration=calibration_service,
+                agent_profiles=profile_checks,
             )
         )  # fmt: skip
-        for shared_gateway in guard.gateways.values():
-            if rate_store is not None and shared_gateway.token_rate_limiter is not None:
-                # M3-10: engines of one project in one process share its bucket and
-                # counters by sharing a store. ``GuardService`` builds the gateways itself, so
-                # the store is handed to each limiter here, before the first check. Every
-                # project keeps its own bucket in it: the store is keyed by project id (M5-06).
-                shared_gateway.token_rate_limiter.store = rate_store
+        for each_gateway in guard.gateways.values():
+            # M3-10, M7-10 step 5: engines of one project share its bucket, counters and
+            # shares by sharing a store. ``GuardService`` builds the gateways itself, so the
+            # store is handed to each here, before the first check. Every project keeps its
+            # own bucket in it: the store is keyed by project id (M5-06).
+            if shared is not None:
+                each_gateway.use_shared_state(shared.rate, shared.health)
+            elif rate_store is not None:
+                each_gateway.use_shared_state(rate_store)
+        if shared is not None:
+            shared.link.on_change = guard.gateway.shared_store_changed
     except BaseException:
-        for step in (model_close, bus_close, store_close, operator_close, background_close):
+        for step in (
+            run_lease_close,
+            shared_close,
+            model_close,
+            bus_close,
+            store_close,
+            operator_close,
+            background_close,
+        ):
             if step is not None:
                 await step.run(timeout_s)
         raise
@@ -1714,6 +1966,10 @@ async def build_engine(
         test_overrides=test_overrides,
         background_close=background_close,
         signed_context_mode=signed_context_mode,
+        shared=shared,
+        shared_close=shared_close,
+        run_ledger=run_ledger,
+        run_lease_close=run_lease_close,
         authenticator=authenticator,
         authorizer=authorizer,
         floor_service=floor_service,
@@ -1738,7 +1994,11 @@ async def build_engine(
         catalog_admin=catalog_admin,
         tool_service=tool_service,
         publish_service=publisher,
+        lifecycle_store=lifecycle_store,
         approval_service=approval_service,
+        agent_service=agent_service,
+        known_payee_service=known_payee_service,
+        run_store_service=run_store_service,
         tier_service=tier_service,
         provider_health_service=(
             ProviderHealthService(platform_store, lambda: guard.gateways)
@@ -1771,11 +2031,13 @@ async def build_engine(
             settings.environment,
         )
     logger.info(
-        "engine built: model=%s store=%s max_in_flight_per_key=%d floor_fail_mode=%s "
-        "signed_context=%s",
+        "engine built: model=%s store=%s serving_copies=%d shared_store=%s "
+        "max_in_flight_per_key=%d (this copy) floor_fail_mode=%s signed_context=%s",
         model.model_id,
         store_kind,
-        settings.gateway.max_in_flight_per_key,
+        settings.serving_copies,
+        "none" if shared is None else "shared",
+        settings.effective_gateway().max_in_flight_per_key,
         settings.platform.floor_fail_mode,
         signed_context_mode,
     )
@@ -2243,6 +2505,21 @@ def _postgres_calibration(pool: Any, operator_pool: Any = None) -> Any:
     return PostgresCalibrationStore(pool, operator_pool)
 
 
+def _label_profile_of(lifecycle: Any) -> Any:
+    async def of(scope: Any, item: Any) -> str | None:
+        return await label_profile(
+            lifecycle, scope, item.bundle_version, item.agent_id, item.guard_point
+        )
+
+    return of
+
+
+def _postgres_registrar(pool: Any, operator_pool: Any = None) -> Any:
+    from guardrail_engine.registrar.adapters.postgres import PostgresRegistrarStore
+
+    return PostgresRegistrarStore(pool, operator_pool)
+
+
 def _postgres_escalations(pool: Any, operator_pool: Any = None) -> Any:
     from guardrail_engine.escalation.adapters.postgres import PostgresEscalationStore
 
@@ -2264,6 +2541,45 @@ def _postgres_lifecycle(
         pool, catalog=catalog, on_integrity_failure=on_integrity_failure,
         operator_pool=operator_pool,
     )  # fmt: skip
+
+
+def _configured_payee_key() -> bytes | None:
+    """``GUARDRAIL_RUN_PAYEE_KEY`` where it is set and long enough: the key under which the
+    tenants' lists of known payees are hashed, whichever run store there is (M6-04 step 4). The
+    list needs the same key everywhere it is written and read. Never put in a message."""
+    key = os.environ.get(RUN_PAYEE_KEY_ENV, "").strip().encode("utf-8", "surrogatepass")
+    return key if len(key) >= MIN_PAYEE_KEY_BYTES else None
+
+
+class _ListSource:
+    """The Guard Service's read of a tenant's list, over the store the Admin API writes."""
+
+    def __init__(self, stores: ScopedKnownPayeeStores) -> None:
+        self._stores = stores
+
+    async def hashes(self, scope: Any, key_check: str) -> frozenset[str]:
+        return await self._stores.scoped(scope).hashes(scope, key_check)
+
+
+def _postgres_key_since(pool: Any) -> Any:
+    """The end-user key's last change as the table says (migration 074), or None if there is no
+    row (or the table can't be read)."""
+
+    async def key_since() -> int | None:
+        try:
+            async with pool.acquire() as conn:
+                return await conn.fetchval("SELECT since FROM end_user_key_epoch WHERE only_row")
+        except Exception:
+            logger.warning("the end-user key's epoch couldn't be read")
+            return None
+
+    return key_since
+
+
+def _postgres_known_payees(pool: Any, operator_pool: Any = None) -> Any:
+    from guardrail_engine.store.adapters.postgres_known_payees import PostgresKnownPayeeStore
+
+    return PostgresKnownPayeeStore(pool, operator_pool)
 
 
 def _postgres_approvals(pool: Any, operator_pool: Any = None) -> Any:
@@ -2375,6 +2691,139 @@ def _postgres_store(
         on_integrity_failure=on_integrity_failure,
         operator_pool=operator_pool,
     )
+
+
+def _shared_store_url(
+    settings: EngineSettings,
+    store: object | None,
+    shared_backend: SharedBackend | None,
+    rate_store: TokenRateStore | None,
+    problems: list[str],
+) -> str | None:
+    """The shared store's URL when the engine is to connect to one, after the checks of what
+    more than one copy needs. Adds to ``problems``; never puts the URL in one."""
+    kind = settings.shared_store.kind
+    shares = shared_backend is not None or kind == "redis"
+    if shares and rate_store is not None:
+        problems.append("rate_store: the shared store keeps the rate limits; don't pass both")
+    if settings.serving_copies > 1:
+        if not shares:
+            problems.append(
+                'shared_store.kind: more than one serving copy needs "redis": each copy would '
+                "count only its own use of every limit"
+            )
+        if store is None and settings.store.kind == "memory":
+            problems.append(
+                "store.kind: 'memory' would give each copy its own policies; more than one "
+                "serving copy needs 'postgres'"
+            )
+    if kind != "redis" or shared_backend is not None:
+        return None
+    url = os.environ.get(SHARED_STORE_URL_ENV, "").strip()
+    if not url:
+        problems.append(
+            f'{SHARED_STORE_URL_ENV}: not set in the environment (shared_store.kind is "redis")'
+        )
+        return None
+    return url
+
+
+def _connect_shared_store(
+    url: str, settings: EngineSettings, repeat: RepeatConfig, refusal: RefusalConfig
+) -> SharedBackend:
+    try:
+        from guardrail_engine.shared.adapters import redis_store
+    except ImportError:
+        raise EngineStartError(
+            'shared store: install the "shared" extra for shared_store.kind = "redis"'
+        ) from None
+    store_settings = settings.shared_store
+    try:
+        redis_store.check_url(url, require_tls=settings.environment != "test")
+        return redis_store.backend(
+            url,
+            namespace=store_settings.namespace,
+            timeout_s=store_settings.timeout_ms / 1000,
+            async_timeout_s=store_settings.async_timeout_ms / 1000,
+            repeat=repeat,
+            refusal=refusal,
+        )
+    except redis_store.RedisStoreURLError as e:
+        raise EngineStartError(f"{SHARED_STORE_URL_ENV}: {e}") from None
+
+
+async def _check_shared_store(backend: SharedBackend) -> None:
+    """The store must take a write at start, so that a wrong address or password is found
+    then, not served around. Tried a few times: the first connection can take longer than a
+    call is allowed."""
+    for attempt in range(SHARED_STORE_START_ATTEMPTS):
+        try:
+            await asyncio.to_thread(backend.probe)
+            return
+        except Exception as e:
+            if attempt == SHARED_STORE_START_ATTEMPTS - 1:
+                # The client's message may name the address.
+                raise EngineStartError(f"shared store: no answer ({type(e).__name__})") from None
+            await asyncio.sleep(SHARED_STORE_START_DELAY_S)
+
+
+def _shared_state(backend: SharedBackend, settings: EngineSettings) -> SharedState:
+    store_settings = settings.shared_store
+    link = StoreLink(
+        retry_after_s=store_settings.retry_s, slow_after_s=store_settings.slow_ms / 1000
+    )
+    return shared_state(
+        backend,
+        link,
+        copies=settings.serving_copies,
+        timeout_s=store_settings.async_timeout_ms / 1000,
+    )
+
+
+def _run_limit_checks(
+    settings: EngineSettings,
+    problems: list[str],
+    *,
+    shares: bool,
+    own_store: bool,
+    run_lease: RunLease | None,
+    run_state_store: RunStateStore | None,
+) -> bytes | None:
+    """What a declared run store needs (M6-04), added to ``problems``; and the shared store's
+    payee key, if it is the shared store and the key is there. Never puts the key in a
+    problem."""
+    declared = settings.run_limits.store
+    if declared == "memory":
+        if (
+            own_store
+            and run_lease is None
+            and run_state_store is None
+            and settings.environment != "test"
+        ):
+            problems.append(
+                "run_limits.store: with a policy store of your own the engine can't tell "
+                "whether there is a shared database to hold the run store's lease in; pass "
+                "run_lease (NoSharedDatabase() if there is none)"
+            )
+        return None
+    if declared != "shared":
+        return None
+    if not shares:
+        problems.append('run_limits.store: "shared" needs shared_store.kind = "redis"')
+    key = os.environ.get(RUN_PAYEE_KEY_ENV, "").strip().encode("utf-8", "surrogatepass")
+    if len(key) < MIN_PAYEE_KEY_BYTES:
+        problems.append(
+            f'{RUN_PAYEE_KEY_ENV}: run_limits.store = "shared" needs a secret of at least '
+            f"{MIN_PAYEE_KEY_BYTES} bytes there, the same for every copy"
+        )
+        return None
+    return key
+
+
+def _postgres_run_lease(pool: Any) -> RunLease:
+    from guardrail_engine.store.adapters.postgres_run_lease import PostgresRunLease
+
+    return PostgresRunLease(pool)
 
 
 async def _connect_pool(dsn: str) -> Any:

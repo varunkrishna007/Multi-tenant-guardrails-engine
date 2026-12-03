@@ -178,7 +178,7 @@ enforced and not just documented.
    loopback integration test, and the measurement of section 5 rerun against the real stack in
    separate processes, committed as a bench script with its result.
 4. **The load test's remote mode** (M3-09), and the runtime profile check of section 9.
-5. **Shared stores**, only if more than one service replica is wanted: the Redis-compatible
+5. **Shared stores** ([built since](m7-10-shared-store.md)), only if more than one service replica is wanted: the Redis-compatible
    adapter for the four stores, the per-replica admission split, the fall-back rules of section 3,
    tested against an in-memory fake that injects latency and outages (there is no Redis in the
    offline environment).

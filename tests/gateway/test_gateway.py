@@ -185,6 +185,7 @@ class Harness:
         *,
         rng=lambda: 0.0,
         health: bool = False,
+        vt: VirtualTime | None = None,
         **kwargs,
     ) -> None:
         # The provider-health breaker (M7-11) is off unless a test asks for it: many tests here
@@ -193,7 +194,7 @@ class Harness:
             config = replace(
                 config or GatewayConfig(), degraded_consecutive=0, degraded_window_calls=0
             )
-        self.vt = VirtualTime()
+        self.vt = vt or VirtualTime()  # given: two gateways on one clock
         self.model = VirtualModel(self.vt)
         self.fake = self.model.fake
         self.meter = InMemoryUsageMeter()
@@ -290,10 +291,10 @@ class TestBudget:
         assert config.budget_margin_s == 0.400
         assert config.budget_margin_fraction == 0.6
         assert dict(config.queue_waits_s) == {
-            "plan": 0.100,
-            "tool_call": 0.100,
-            "output": 0.100,
-            "input": 0.300,
+            "plan": 0.400,
+            "tool_call": 0.400,
+            "output": 0.400,
+            "input": 0.400,
             "tool_result": 0.400,
         }
         assert config.budget_cap_s == 3.000  # R6.3 after U7
@@ -527,12 +528,12 @@ def questions(n: int) -> dict:
 R6_3_DEFAULT_TABLE = {
     # (guard point, input tokens, questions):
     #     (expected p50, attempt deadline, queue allowance, cap, retry window) in ms
-    ("output", 4_000, 12): (675, 1_080, 100, 3_000, 1_820),  # floor-sized
-    ("plan", 16_000, 50): (880, 1_408, 100, 3_000, 1_492),  # critical path at maximum
-    ("tool_call", 16_000, 50): (880, 1_408, 100, 3_000, 1_492),
-    ("output", 16_000, 50): (880, 1_408, 100, 3_000, 1_492),
+    ("output", 4_000, 12): (675, 1_080, 400, 3_000, 1_520),  # floor-sized
+    ("plan", 16_000, 50): (880, 1_408, 400, 3_000, 1_192),  # critical path at maximum
+    ("tool_call", 16_000, 50): (880, 1_408, 400, 3_000, 1_192),
+    ("output", 16_000, 50): (880, 1_408, 400, 3_000, 1_192),
     ("tool_result", 16_000, 50): (880, 1_408, 400, 3_000, 1_192),  # per chunk
-    ("input", 16_000, 200): (1_180, 1_888, 300, 4_000, 1_812),  # input at maximum
+    ("input", 16_000, 200): (1_180, 1_888, 400, 4_000, 1_712),  # input at maximum
 }
 """R6.3's default table after U7, as the backlog states it: the one place the expected
 default numbers live in these tests. When the defaults change, this table (and the
@@ -643,7 +644,7 @@ class TestComputedBudget:
         assert GatewayConfig(budgets_s={"input": 2.5}).budget_for("output", **size) == 3.0
         parts = config.budget_parts("input", **size)
         assert parts.override
-        assert (parts.queue_wait_s, parts.attempt_deadline_s) == pytest.approx((0.300, 1.888))
+        assert (parts.queue_wait_s, parts.attempt_deadline_s) == pytest.approx((0.400, 1.888))
         # tool_result: 400 ms of allowance, but only 1.0 - 0.628 = 0.372 s is left after the
         # expected call
         small = config.budget_parts("tool_result", input_tokens=10, question_count=2)
@@ -766,13 +767,42 @@ class TestComputedBudget:
         assert (capped.retry_after_ms, capped.capacity_limited) == (1_000, True)
         assert immortal.started == 2
 
+    async def test_a_queued_check_fails_as_soon_as_every_slot_is_an_orphan(self, immortal):
+        # Four hung calls take the slots at 0 and run to the end of their 3 s budget, with no
+        # retry (so nothing else happens on the key afterwards). A fifth check arrives at
+        # 2.8 s and queues, with allowance until 3.2 s. At 3.01 s (the budget, then the 10 ms
+        # grace) all four become orphans. No slot is expected to come free, so the queued
+        # check fails then, with the fallback hint, not when its allowance runs out.
+        vt = VirtualTime()
+        gateway = DecisionGateway(
+            immortal, config=GatewayConfig(**ONE_ATTEMPT), clock=vt.now, sleep=vt.sleep
+        )
+
+        async def check():
+            return await gateway.decide_timed(
+                tenant_id="t_x", guard_point="output", input=INPUT, questions=QUESTIONS
+            )
+
+        hung = [asyncio.ensure_future(check()) for _ in range(DEFAULT_MAX_IN_FLIGHT_PER_KEY)]
+        await vt.sleep(2.8)
+        late = await check()
+        admission_failure(late.result, REASON_ADMISSION_WAIT)
+        assert "predicted queue wait inf ms" in late.result.message
+        assert gateway.orphans_in_flight == DEFAULT_MAX_IN_FLIGHT_PER_KEY
+        assert late.timing.queue_wait_ms == pytest.approx(210, abs=1)  # 3,010 - 2,800
+        assert (late.retry_after_ms, late.capacity_limited) == (FALLBACK_RETRY_AFTER_MS, True)
+        assert late.timing.provider_calls == 0
+        assert gateway.queued() == 0
+        await asyncio.gather(*hung)
+
     async def test_m1_15_a_burst_of_hung_calls_never_exceeds_the_in_flight_limit(self, immortal):
         # Six checks at once on a provider that hangs and ignores cancellation. Four take the
-        # slots; the other two can't queue (628 ms predicted > the 100 ms allowance) and fail
-        # fast. The four are cut at their attempt deadline and become orphans holding every
-        # slot, so their retries can't be admitted: each keeps its first timeout. The
-        # provider never sees more than the limit, and the next check is refused with the
-        # 1,000 ms fallback hint.
+        # slots; the other two queue and, no slot coming free, are refused when their 400 ms
+        # allowance runs out. (The 628 ms predicted wait fits the budget, and it is not held
+        # against the allowance.) The four are cut at their attempt deadline and become
+        # orphans holding every slot, so their retries can't be admitted: each keeps its
+        # first timeout. The provider never sees more than the limit, and the next check is
+        # refused with the 1,000 ms fallback hint.
         vt = VirtualTime()
         gateway = DecisionGateway(immortal, clock=vt.now, sleep=vt.sleep)
 
@@ -789,7 +819,12 @@ class TestComputedBudget:
         assert (len(timeouts), len(refused)) == (limit, 2)
         assert all(r.timing.provider_calls == 1 for r in timeouts)
         assert all(r.result.reason == REASON_ADMISSION_WAIT for r in refused)
-        assert all((r.retry_after_ms, r.capacity_limited) == (628, True) for r in refused)
+        assert all("queue allowance ran out" in r.result.message for r in refused)
+        assert [r.timing.queue_wait_ms for r in refused] == pytest.approx([400, 400])
+        assert all(r.timing.provider_calls == 0 for r in refused)
+        # At 400 ms each of the four has 628 - 400 = 228 ms of its expected time left, and
+        # with nobody ahead of the refused call that is its predicted wait: the hint.
+        assert [(r.retry_after_ms, r.capacity_limited) for r in refused] == [(228, True)] * 2
         assert gateway.orphans_in_flight == limit <= gateway.config.max_orphans
         after = await check()
         admission_failure(after.result, REASON_ADMISSION_WAIT)
@@ -2124,12 +2159,12 @@ class TestAdmissionControl:
         await asyncio.gather(*tasks)
         assert h.model.inputs == list("abcde")
 
-    async def test_default_burst_runs_4_and_fails_the_rest_fast(self):
-        # Defaults: 4 slots, expected call 628 ms, budget 1,128 ms of which 100 ms is the
-        # queue allowance. With 4 calls just started, a fifth predicts 4/4 x 628 = 628 ms of
-        # wait: over the budget (628 + 628 > 1,128) and the 100 ms allowance alike. So
-        # nothing queues: the burst runs 4 and the rest fail fast.
-        h = Harness()
+    async def test_a_burst_under_a_tight_budget_runs_4_and_fails_the_rest_fast(self):
+        # Defaults: 4 slots, expected call 628 ms, and a fixed 1,128 ms budget here. With 4
+        # calls just started, a fifth predicts 4/4 x 628 = 628 ms of wait: 628 + 628 doesn't
+        # fit the budget, so nothing queues: the burst runs 4 and the rest fail fast. (The
+        # prediction is held against the budget only, not against the queue allowance.)
+        h = Harness(GatewayConfig(default_budget_s=1.128))
         h.model.latency_s = 0.1
         results = await asyncio.gather(*checks(h, 6))
         assert [isinstance(r, Answered) for r in results] == [True] * 4 + [False] * 2
@@ -2138,6 +2173,18 @@ class TestAdmissionControl:
         assert h.model.started == 4
         assert h.model.peak == 4
         assert h.elapsed == pytest.approx(0.1)
+
+    async def test_a_default_burst_serves_the_5th_and_6th_when_the_slots_come_free(self):
+        # The real defaults (3 s budget, 400 ms allowance): the same six checks on a model that
+        # takes 100 ms. Four start at once; the other two queue, although the prediction
+        # (628 ms) is longer than the allowance, and are served when the slots come free.
+        h = Harness()
+        h.model.latency_s = 0.1
+        results = await asyncio.gather(*checks(h, 6))
+        assert all(isinstance(r, Answered) for r in results)
+        assert h.model.started == 6
+        assert h.model.peak == 4
+        assert h.elapsed == pytest.approx(0.2)
 
     # ------------------------------------------------------------ predicted wait
 
@@ -2934,17 +2981,19 @@ class TestOwnExpectedLatency:
         assert config.budget_for("input", **large) == pytest.approx(4.000)
 
     async def test_floor_check_after_two_input_checks_is_refused_fast(self):
-        # Two input checks (1.18 s each) start at 0. A floor check at 0.1 s: they have
-        # 1.08 s left each, so it predicts 1.08 s of wait, over its 1 s queue allowance, and
-        # fails at once. Charged its own 0.675 s each, they'd predict 0.575 s and queue it.
-        h = Harness(self.MIXED)
+        # Two input checks (1.18 s each) start at 0. A floor check at 0.1 s with a 1.7 s
+        # budget: they have 1.08 s left each, so it predicts 1.08 s of wait, which with its
+        # own 0.675 s doesn't fit, and it fails at once. Charged its own 0.675 s each,
+        # they'd predict 0.575 s, which fits, and queue it.
+        h = Harness(replace(self.MIXED, budget_cap_s=1.7))
         h.model.slow_next(1.18, 1.18)
         large = [asyncio.ensure_future(h.decide(**INPUT_SIZED)) for _ in range(2)]
         await h.vt.sleep(0.1)
         result = admission_failure(await h.decide(**FLOOR_SIZED), REASON_ADMISSION_WAIT)
-        assert "predicted queue wait 1080 ms exceeds the remaining queue allowance 1000 ms" in (
-            result.message
-        )
+        assert (
+            "predicted queue wait 1080 ms + expected call 675 ms exceeds the remaining budget "
+            "1700 ms"
+        ) in result.message
         assert h.elapsed == pytest.approx(0.1)  # fast
         assert h.model.started == 2
         assert all(isinstance(r, Answered) for r in await asyncio.gather(*large))

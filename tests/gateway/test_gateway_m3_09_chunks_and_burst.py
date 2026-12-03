@@ -5,7 +5,8 @@ none) and take one place in the fair queue. Virtual time, no provider."""
 import asyncio
 
 import pytest
-from test_gateway import QUESTIONS
+from test_gateway import INPUT, ONE_ATTEMPT, QUESTIONS, VirtualTime, close_gateways  # noqa: F401
+from test_gateway_m1_15 import ScriptedModel, gateway_on
 from test_gateway_m3_07 import (
     BIG,
     LONG_QUEUE,
@@ -19,8 +20,8 @@ from test_gateway_m3_07 import (
     tiers,
 )
 
-from guardrail_engine.decision import Failed
-from guardrail_engine.gateway import QuotaConfig
+from guardrail_engine.decision import FailureKind
+from guardrail_engine.gateway import GatewayConfig, QuotaConfig
 from guardrail_engine.gateway.gateway import USAGE_CHECK
 
 CHUNKS = 3
@@ -208,67 +209,249 @@ class TestChunkGroup:
         assert group.tag == first and first[1] - first[0] == 300
 
 
-class TestSiblingAwareAllowance:
-    async def test_a_chunk_never_waits_out_other_tenants_tokens(self):
-        """A chunk never waits out other tenants' calls (the sibling-aware allowance was tried
-        and dropped): when others drew the project's tokens, a chunk waiting for tokens is
-        refused at its allowance, as any call is, and the others aren't starved."""
+class TestPartSentChecks:
+    """Once one chunk of a check has been sent, the others wait as long as the check's budget
+    still covers the call: refusing one would waste the calls already paid for (M3-09)."""
+
+    @staticmethod
+    async def run(others: bool, *, holder: bool = False, holder_lead_s: float = 0.01):
+        """A two-chunk check from one tenant on a gateway with one slot, so its second chunk
+        waits for the first (a 1 s call). The project's bucket holds three calls and refills
+        one every 1.67 s. ``others``: three other tenants draw from it at 0.9 s, each on a
+        gateway of its own. ``holder``: another tenant takes the one slot ``holder_lead_s``
+        before the chunks arrive, so that neither is sent until its call ends."""
         from test_gateway_m3_10 import config_for
 
         est = estimate_of(text(0))
-        # a project bucket that holds three calls and refills one every 1.67 s
-        project = config_for(est, 1.67)
-        quotas = QuotaConfig(tiers=tiers(standard=share_of(est, 10**9)))
-
-        async def run(others: bool):
-            rig = QRig(
-                quotas,
-                project=project,
-                gateways=4,
-                gateway_kwargs={"max_in_flight_per_key": 1},
-                model_kwargs={"latency_s": 1.0},
+        rig = QRig(
+            QuotaConfig(tiers=tiers(standard=share_of(est, 10**9))),
+            project=config_for(est, 1.67),
+            gateways=4,
+            gateway_kwargs={"max_in_flight_per_key": 1},
+            model_kwargs={"latency_s": 1.0},
+        )
+        g = rig.gateways[0]
+        first = []
+        if holder:
+            first = [rig.start(input="H0" + rig.input[2:], tenant_id="t_h")]
+            await rig.vt.sleep(holder_lead_s)
+        inputs = [f"{i:04d}" + rig.input[4:] for i in range(2)]
+        group = g.check_group(inputs, QUESTIONS)
+        calls = [
+            asyncio.ensure_future(
+                g.decide_timed(
+                    tenant_id="t_a",
+                    guard_point="tool_result",
+                    input=x,
+                    questions=QUESTIONS,
+                    group=group,
+                    group_index=i,
+                )
             )
-            g = rig.gateways[0]
-            inputs = [f"{i:04d}" + rig.input[4:] for i in range(2)]
-            group = g.check_group(inputs, QUESTIONS)
-            calls = [
+            for i, x in enumerate(inputs)
+        ]
+        extra = []
+        if others:
+            await rig.vt.sleep(0.9)
+            extra = [
                 asyncio.ensure_future(
-                    g.decide_timed(
-                        tenant_id="t_a",
+                    rig.gateways[k].decide_timed(
+                        tenant_id=f"t_{k}",
                         guard_point="tool_result",
-                        input=x,
+                        input=f"B{k}" + rig.input[2:],
                         questions=QUESTIONS,
-                        group=group,
-                        group_index=i,
                     )
                 )
-                for i, x in enumerate(inputs)
+                for k in (1, 2, 3)
             ]
-            extra = []
-            if others:
-                await rig.vt.sleep(0.9)
-                extra = [
-                    asyncio.ensure_future(
-                        rig.gateways[k].decide_timed(
-                            tenant_id=f"t_{k}",
-                            guard_point="tool_result",
-                            input=f"B{k}" + rig.input[2:],
-                            questions=QUESTIONS,
-                        )
-                    )
-                    for k in (1, 2, 3)
-                ]
-            results = await asyncio.gather(*calls, *extra)
-            return results[:2], results[2:], rig
+        results = await asyncio.gather(*calls, *extra, *first)
+        return results[:2], results[2 : 2 + len(extra)], group
 
-        mine, theirs, _rig = await run(others=True)
-        late = mine[1]
-        assert isinstance(late.result, Failed) and late.result.reason in (
-            "admission_wait",
-            "token_rate",
-        )  # waiting on other tenants' tokens: refused, not waited out on the budget
-        assert late.timing.queue_wait_ms <= 1_500
-        assert len(answered(theirs)) >= 2  # and the other tenants weren't starved by it
+    async def test_a_sent_chunks_sibling_waits_past_the_allowance(self):
+        # The second chunk's slot is 1 s away, past the 400 ms tool_result allowance.
+        mine, _, group = await self.run(others=False)
+        assert len(answered(mine)) == 2
+        assert mine[1].timing.queue_wait_ms == pytest.approx(1_000, abs=5)
+        assert group.sent == {0, 1}
+
+    async def test_it_waits_out_other_tenants_tokens_too_and_they_are_not_starved(self):
+        # Others draw the project's tokens while the second chunk waits. It waits for the
+        # refill as well, inside the check's budget; the others are served from what was
+        # there when they arrived.
+        mine, theirs, _ = await self.run(others=True)
+        assert len(answered(mine)) == 2
+        assert 1_000 < mine[1].timing.queue_wait_ms < 3_000
+        assert len(answered(theirs)) >= 2
+
+    async def test_chunks_of_a_check_with_nothing_sent_keep_the_allowance(self):
+        # Another tenant holds the slot for 1 s: neither chunk is sent, so both are refused
+        # when the allowance runs out, and nothing is paid for.
+        mine, _, group = await self.run(others=False, holder=True)
+        assert [r.result.reason for r in mine] == ["admission_wait"] * 2
+        assert [r.timing.queue_wait_ms for r in mine] == pytest.approx([400, 400])
+        assert [r.timing.provider_calls for r in mine] == [0, 0]
+        assert group.sent == set()
+
+    async def test_a_sibling_sent_during_the_wait_lifts_the_allowance(self):
+        # Neither chunk is sent when they queue. The slot comes free 300 ms later, inside the
+        # allowance: the first chunk is sent, and the second, which has been waiting on its
+        # allowance since the same moment, waits on past it (1.3 s in all) and is answered.
+        mine, _, group = await self.run(others=False, holder=True, holder_lead_s=0.7)
+        assert len(answered(mine)) == 2
+        assert mine[0].timing.queue_wait_ms == pytest.approx(300, abs=5)
+        assert mine[1].timing.queue_wait_ms == pytest.approx(1_300, abs=5)
+        assert group.sent == {0, 1}
+
+    @staticmethod
+    def part_sent(gateway, *, tenant_id="t_a"):
+        """A two-chunk check submitted to ``gateway``: (its calls, its group)."""
+        inputs = [f"{i:04d}" + INPUT[4:] for i in range(2)]
+        group = gateway.check_group(inputs, QUESTIONS)
+        calls = [
+            asyncio.ensure_future(
+                gateway.decide_timed(
+                    tenant_id=tenant_id,
+                    guard_point="tool_result",
+                    input=x,
+                    questions=QUESTIONS,
+                    group=group,
+                    group_index=i,
+                )
+            )
+            for i, x in enumerate(inputs)
+        ]
+        return calls, group
+
+    async def test_the_budget_ends_a_part_sent_wait(self):
+        # One slot, and the first chunk's call runs to the end of the budget. The second waits
+        # until only the expected call (250 ms) is left of its 3 s, and no longer.
+        vt = VirtualTime()
+        gateway = gateway_on(
+            vt,
+            ScriptedModel(vt, (10.0, None)),
+            GatewayConfig(max_in_flight_per_key=1, expected_latency_s=0.25, **ONE_ATTEMPT),
+        )
+        calls, group = self.part_sent(gateway)
+        first, second = await asyncio.gather(*calls)
+        assert group.sent == {0}
+        assert first.result.kind is FailureKind.TIMEOUT
+        assert second.result.reason == "admission_wait"
+        assert "budget ran out while queued" in second.result.message
+        assert second.timing.queue_wait_ms == pytest.approx(2_750, abs=1)
+        assert second.timing.provider_calls == 0
+        assert gateway.queued() == 0
+
+    async def test_an_open_breaker_ends_a_part_sent_wait(self):
+        # The provider is held degraded 1 s in, long past the allowance: the waiting chunk
+        # fails then.
+        vt = VirtualTime()
+        gateway = gateway_on(
+            vt,
+            ScriptedModel(vt, (2.0, None)),
+            GatewayConfig(max_in_flight_per_key=1, expected_latency_s=0.25, **ONE_ATTEMPT),
+        )
+        calls, group = self.part_sent(gateway)
+        await vt.sleep(1.0)
+        assert gateway.queued() == 1
+        gateway.force_degraded(True)
+        second = await calls[1]
+        assert group.sent == {0}
+        assert second.result.reason == "provider_degraded"
+        assert second.timing.queue_wait_ms == pytest.approx(1_000, abs=1)
+        assert second.timing.provider_calls == 0
+        await calls[0]
+
+    async def test_a_full_queue_can_push_a_part_sent_chunk_out(self):
+        # A one-place queue holds the second chunk. Another tenant's input check, which holds
+        # no place, takes it: the chunk leaves ``admission_queue_full``, part-sent or not.
+        est = estimate_of(text(0))
+        rig = QRig(
+            QuotaConfig(tiers=tiers(standard=share_of(est, 10**9))),
+            gateway_kwargs={"max_in_flight_per_key": 1, "max_queued_per_key": 1},
+            model_kwargs={"latency_s": 1.0},
+        )
+        calls, group = self.part_sent(rig.gateway)
+        await rig.vt.sleep(0.6)  # past the chunk's allowance
+        assert rig.gateway.queued() == 1
+        newcomer = rig.start(input="N0" + rig.input[2:], tenant_id="t_b", guard_point="input")
+        second = await calls[1]
+        assert group.sent == {0}
+        assert second.result.reason == "admission_queue_full"
+        assert second.timing.provider_calls == 0
+        await asyncio.gather(calls[0], newcomer)
+
+    async def test_a_part_sent_head_holds_the_line_but_not_another_calls_allowance(self):
+        # The second chunk heads the queue for about 1 s. Behind it, another tenant's
+        # tool_result can't start, and is refused at its own 400 ms. An input check arriving
+        # later goes in front of the chunk, as its priority has it.
+        est = estimate_of(text(0))
+        rig = QRig(
+            QuotaConfig(tiers=tiers(standard=share_of(est, 10**9))),
+            gateway_kwargs={"max_in_flight_per_key": 1},
+            model_kwargs={"latency_s": 1.0},
+        )
+        calls, _ = self.part_sent(rig.gateway)
+        await rig.vt.sleep(0.1)
+        behind = rig.start(input="B0" + rig.input[2:], tenant_id="t_b", guard_point="tool_result")
+        await rig.vt.sleep(0.6)
+        ahead = rig.start(input="C0" + rig.input[2:], tenant_id="t_c", guard_point="input")
+        behind_done, second, ahead_done = await asyncio.gather(behind, calls[1], ahead)
+        assert behind_done.result.reason == "admission_wait"
+        assert behind_done.timing.queue_wait_ms == pytest.approx(400, abs=1)
+        assert len(answered([second, ahead_done])) == 2
+        assert ahead_done.timing.queue_wait_ms == pytest.approx(300, abs=5)  # served first
+        assert second.timing.queue_wait_ms == pytest.approx(2_000, abs=10)
+        await calls[0]
+
+    async def test_a_part_sent_chunk_waiting_for_tokens_holds_the_line_behind_it(self):
+        # Slots are free; the project's bucket is the shortage. It holds one call, which the
+        # first chunk takes, and the second waits 1.5 s for the next. A much smaller
+        # tool_result behind it has its tokens long before that, but only the head may start:
+        # it is refused when its own 400 ms runs out, not held for the head's 1.5 s.
+        from test_gateway_m3_10 import Rig, config_for
+        from test_gateway_m3_10 import estimate_of as project_estimate
+
+        def chunk(i):
+            return f"{i:04d} " + "word " * 800
+
+        full, small = chunk(0), "word "
+        rig = Rig(config_for(project_estimate(full), 1.5))
+        assert project_estimate(small) < project_estimate(full) / 3
+        rig.drain_bucket(leave=project_estimate(full))
+        inputs = [chunk(i + 1) for i in range(2)]
+        group = rig.gateway.check_group(inputs, QUESTIONS)
+        calls = [
+            asyncio.ensure_future(
+                rig.gateway.decide_timed(
+                    tenant_id="t_a",
+                    guard_point="tool_result",
+                    input=x,
+                    questions=QUESTIONS,
+                    group=group,
+                    group_index=i,
+                )
+            )
+            for i, x in enumerate(inputs)
+        ]
+        await rig.vt.sleep(0.1)
+        behind = await rig.check("tool_result", input=small, tenant_id="t_b")
+        assert behind.result.reason == "token_rate"
+        assert behind.timing.queue_wait_ms == pytest.approx(400, abs=1)
+        # the bucket held more than the small call needed all along its last 100 ms
+        assert rig.level() > project_estimate(small)
+        first, second = await asyncio.gather(*calls)
+        assert len(answered([first, second])) == 2
+        assert second.timing.queue_wait_ms == pytest.approx(1_500, abs=5)
+
+    def test_a_chunks_own_call_does_not_make_it_a_sibling(self):
+        # A retry of the only chunk sent keeps the allowance, as a retry of any call does.
+        from guardrail_engine.gateway.tenant_quota import CheckGroup
+
+        group = CheckGroup((1, 1, 1))
+        assert not group.sibling_sent(0)
+        group.sent.add(0)
+        assert not group.sibling_sent(0)
+        assert group.sibling_sent(1) and group.sibling_sent(2)
 
     async def test_the_checks_bucket_holds_at_least_one_check_per_chunk(self):
         est = estimate_of(text(0))

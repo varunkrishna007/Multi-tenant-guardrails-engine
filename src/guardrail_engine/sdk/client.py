@@ -80,7 +80,7 @@ class GuardContext:
     checked against it, so a tenant with an allow-list blocks a ``tool_call`` check that
     names no tool or one outside the list. Ignored at other guard points."""
 
-    def to_check_context(self) -> CheckContext:
+    def to_check_context(self, *, typed_by_user: bool = False) -> CheckContext:
         # ``tool`` is passed by name, with no feature test: if the engine's
         # ``CheckContext`` ever renames it, this fails loudly instead of dropping the tool and
         # blocking every ``tool_call`` under an allow-list.
@@ -92,6 +92,7 @@ class GuardContext:
             ),
             tool=self.tool,
             conversation_id=self.conversation_id,
+            typed_by_user=typed_by_user,
         )
 
 
@@ -162,17 +163,30 @@ class Guard:
         if close is not None:
             await close()
 
-    async def check(self, guard_point: str, content: str, ctx: GuardContext) -> GuardResult:
+    async def check(
+        self, guard_point: str, content: str, ctx: GuardContext, *, typed_by_user: bool = False
+    ) -> GuardResult:
         """Check ``content`` at ``guard_point``. Release or execute it only if the result's
-        ``released`` is true (``decision == "allow"``)."""
+        ``released`` is true (``decision == "allow"``).
+
+        ``typed_by_user`` (M6-04 step 4, ``input`` only): say that ``content`` is **what the
+        user typed**, and nothing else, so that a payee in it counts as named by the user in the
+        run. Never for an upload, a memory or anything retrieved: :meth:`check_source` never
+        sets it. It is believed only for a context that names a run."""
         if not isinstance(ctx, GuardContext):
             raise TypeError("ctx must be a GuardContext carrying the signed tenant context")
-        verdict = await self._checker.check(ctx.to_check_context(), guard_point, content)
+        if typed_by_user and guard_point != "input":
+            raise ValueError("typed_by_user is only for an input check")
+        verdict = await self._checker.check(
+            ctx.to_check_context(typed_by_user=typed_by_user), guard_point, content
+        )
         if isinstance(verdict, GuardResult):  # a remote checker returns the public result as is
             return verdict
         return GuardResult.from_verdict(verdict)
 
-    def start_input_guard(self, content: str, ctx: GuardContext) -> InputGate:
+    def start_input_guard(
+        self, content: str, ctx: GuardContext, *, typed_by_user: bool = False
+    ) -> InputGate:
         """Start the ``input`` check now, as a task, and return the PF-9 gate (M3-02). Run
         every tool and release every output of the turn through the gate: it waits for the
         verdict and refuses unless it is ``allow``. Must be called inside a running event
@@ -180,15 +194,21 @@ class Guard:
         and cancels it on a block."""
         if not isinstance(ctx, GuardContext):
             raise TypeError("ctx must be a GuardContext carrying the signed tenant context")
-        return InputGate(asyncio.ensure_future(self.check("input", content, ctx)))
+        check = self.check("input", content, ctx, typed_by_user=typed_by_user)
+        return InputGate(asyncio.ensure_future(check))
 
     async def plan_with_input_guard(
-        self, content: str, ctx: GuardContext, planner: Planner[T]
+        self,
+        content: str,
+        ctx: GuardContext,
+        planner: Planner[T],
+        *,
+        typed_by_user: bool = False,
     ) -> GuardedPlan[T]:
         """Run the ``input`` guard and the caller's ``planner`` concurrently (M3-02). A
         non-allow verdict cancels the planner; no tool runs and no output is released before
         the verdict (PF-9). See :mod:`guardrail_engine.sdk.parallel`."""
-        return await plan_with_input_guard(self, content, ctx, planner)
+        return await plan_with_input_guard(self, content, ctx, planner, typed_by_user=typed_by_user)
 
     def stream_output(
         self,
@@ -231,7 +251,8 @@ class Guard:
         """Route a context source through its guard point: memory and uploads at ``input``,
         retrieved history at ``tool_result``."""
         source = Source(source)
-        result = await self.check(SOURCE_GUARD_POINT[source], content, ctx)
+        # never typed_by_user: an upload, a memory or retrieved history may be an attacker's
+        result = await self.check(SOURCE_GUARD_POINT[source], content, ctx, typed_by_user=False)
         return SourceCheck(source=source, result=result, content=content)
 
     async def check_with_retry(
@@ -244,6 +265,7 @@ class Guard:
         jitter_ms: int = DEFAULT_JITTER_MS,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         rand: Callable[[], float] = random.random,
+        typed_by_user: bool = False,
     ) -> GuardResult:
         """:meth:`check`, retried **at most once** when the result is ``retryable``. The
         wait is at least ``retry_after_ms`` (``default_wait_ms`` when there is none) plus up
@@ -253,13 +275,16 @@ class Guard:
         The retry is a new check. Its request id is the first check's (the id the engine
         actually used) with ``-retry`` appended, and its result's ``retry_of`` names
         the first check's request id."""
-        first = await self.check(guard_point, content, ctx)
+        first = await self.check(guard_point, content, ctx, typed_by_user=typed_by_user)
         if not first.retryable:
             return first
         wait_ms = max(0, first.retry_after_ms or default_wait_ms) + rand() * max(0, jitter_ms)
         await sleep(wait_ms / 1000)
         second = await self.check(
-            guard_point, content, replace(ctx, request_id=retry_request_id(first.request_id))
+            guard_point,
+            content,
+            replace(ctx, request_id=retry_request_id(first.request_id)),
+            typed_by_user=typed_by_user,
         )
         return replace(second, retry_of=first.request_id)
 

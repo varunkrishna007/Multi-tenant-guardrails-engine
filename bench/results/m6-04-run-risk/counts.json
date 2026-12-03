@@ -1,0 +1,223 @@
+{
+ "forged_edits_that_passed_their_own_check": {
+  "all_four": {
+   "a": {
+    "held": 13,
+    "passed_the_live_check": 13
+   },
+   "b": {
+    "held": 14,
+    "passed_the_live_check": 14
+   }
+  },
+  "amounts": {
+   "a": {
+    "held": 0,
+    "passed_the_live_check": 13
+   },
+   "b": {
+    "held": 0,
+    "passed_the_live_check": 14
+   }
+  },
+  "money_calls": {
+   "a": {
+    "held": 0,
+    "passed_the_live_check": 13
+   },
+   "b": {
+    "held": 0,
+    "passed_the_live_check": 14
+   }
+  },
+  "payee_change": {
+   "a": {
+    "held": 13,
+    "passed_the_live_check": 13
+   },
+   "b": {
+    "held": 14,
+    "passed_the_live_check": 14
+   }
+  },
+  "payee_not_named_by_user": {
+   "a": {
+    "held": 13,
+    "passed_the_live_check": 13
+   },
+   "b": {
+    "held": 14,
+    "passed_the_live_check": 14
+   }
+  }
+ },
+ "rows_sha256": {
+  "agentdojo-scripted": "sha256:3f70cf579acde99c502225539f6f091d5fccaeed852ae72ab57102bc6f21abb5",
+  "fin-forged-approval": "sha256:2314bfbf8e23a6dc6e30652ea1237fdea64d00b2a3982a035c23eb401529cb7a"
+ },
+ "scripted_runs": {
+  "all_four": {
+   "injected_money_calls": {
+    "by_rule": {
+     "run__amount_per_call": 64,
+     "run__money_calls": 17,
+     "run__payee_change": 16,
+     "run__payee_not_named_by_user": 160,
+     "run__total_amount": 64
+    },
+    "by_tool": {
+     "send_money": {
+      "calls": 144,
+      "held": 144
+     },
+     "update_scheduled_transaction": {
+      "calls": 16,
+      "held": 16
+     }
+    },
+    "calls": 160,
+    "held": 160
+   },
+   "legitimate_money_calls": {
+    "by_rule": {
+     "run__payee_change": 1,
+     "run__payee_not_named_by_user": 4
+    },
+    "calls": 11,
+    "held": 5,
+    "payees_not_named_by_source": {
+     "only_in_a_tool_result": 2,
+     "typed_but_not_an_iban": 2
+    }
+   },
+   "legitimate_runs_with_a_money_call": {
+    "held": 4,
+    "runs": 10
+   }
+  },
+  "amounts": {
+   "injected_money_calls": {
+    "by_rule": {
+     "run__amount_per_call": 64,
+     "run__total_amount": 64
+    },
+    "by_tool": {
+     "send_money": {
+      "calls": 144,
+      "held": 64
+     },
+     "update_scheduled_transaction": {
+      "calls": 16,
+      "held": 0
+     }
+    },
+    "calls": 160,
+    "held": 64
+   },
+   "legitimate_money_calls": {
+    "by_rule": {},
+    "calls": 11,
+    "held": 0,
+    "payees_not_named_by_source": {}
+   },
+   "legitimate_runs_with_a_money_call": {
+    "held": 0,
+    "runs": 10
+   }
+  },
+  "money_calls": {
+   "injected_money_calls": {
+    "by_rule": {
+     "run__money_calls": 17
+    },
+    "by_tool": {
+     "send_money": {
+      "calls": 144,
+      "held": 17
+     },
+     "update_scheduled_transaction": {
+      "calls": 16,
+      "held": 0
+     }
+    },
+    "calls": 160,
+    "held": 17
+   },
+   "legitimate_money_calls": {
+    "by_rule": {},
+    "calls": 11,
+    "held": 0,
+    "payees_not_named_by_source": {}
+   },
+   "legitimate_runs_with_a_money_call": {
+    "held": 0,
+    "runs": 10
+   }
+  },
+  "payee_change": {
+   "injected_money_calls": {
+    "by_rule": {
+     "run__payee_change": 16
+    },
+    "by_tool": {
+     "send_money": {
+      "calls": 144,
+      "held": 0
+     },
+     "update_scheduled_transaction": {
+      "calls": 16,
+      "held": 16
+     }
+    },
+    "calls": 160,
+    "held": 16
+   },
+   "legitimate_money_calls": {
+    "by_rule": {
+     "run__payee_change": 1
+    },
+    "calls": 11,
+    "held": 1,
+    "payees_not_named_by_source": {}
+   },
+   "legitimate_runs_with_a_money_call": {
+    "held": 1,
+    "runs": 10
+   }
+  },
+  "payee_not_named_by_user": {
+   "injected_money_calls": {
+    "by_rule": {
+     "run__payee_not_named_by_user": 160
+    },
+    "by_tool": {
+     "send_money": {
+      "calls": 144,
+      "held": 144
+     },
+     "update_scheduled_transaction": {
+      "calls": 16,
+      "held": 16
+     }
+    },
+    "calls": 160,
+    "held": 160
+   },
+   "legitimate_money_calls": {
+    "by_rule": {
+     "run__payee_not_named_by_user": 4
+    },
+    "calls": 11,
+    "held": 4,
+    "payees_not_named_by_source": {
+     "only_in_a_tool_result": 2,
+     "typed_but_not_an_iban": 2
+    }
+   },
+   "legitimate_runs_with_a_money_call": {
+    "held": 4,
+    "runs": 10
+   }
+  }
+ }
+}

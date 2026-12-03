@@ -1,10 +1,14 @@
 """The R1 evidence gate (M2-07): a tenant rule may enforce only on evidence.
 
 Applies to a publish or a promotion that would enforce, and to each tenant (``t__``) rule whose
-own ``mode`` is ``enforce`` (the default). A rule in ``shadow`` is exempt, so is every floor and
-pack rule (they carry platform calibration), and a fork of a pack rule is treated as free text.
+own ``mode`` is ``enforce`` (the default), **an agent profile's rules too** (M8-06). A rule in
+``shadow`` is exempt, so is every floor and pack rule (they carry platform calibration), and a
+fork of a pack rule is treated as free text.
 A new tenant rule therefore starts with rule-level ``mode: shadow`` inside whatever version it
 is published in.
+
+* **Whose examples count** (M8-06). A profile's rule is shown only by the golden sets of that
+  profile, and a tenant rule only by the sets of no profile.
 
 * **Label counts.** For each guard point the rule runs on, at least 20 labelled examples with at
   least 5 ``block`` and 5 ``allow``; a ``severity: high`` rule needs at least 50 with 15 on each
@@ -53,6 +57,7 @@ from typing import Any, Protocol
 
 from guardrail_engine.admin.golden import ScopedGoldenStores
 from guardrail_engine.admin.lifecycle import PublishEvent, RuleSnapshot, rule_snapshots
+from guardrail_engine.policy.profiles import document_rules
 from guardrail_engine.tenant_scope import TenantScope
 
 SOAK = timedelta(hours=72)
@@ -68,6 +73,8 @@ class GateFailure:
     """``label_counts``, ``shadow_soak``, ``precision`` or ``regression``."""
     message: str
     guard_point: str | None = None
+    profile: str | None = None
+    """The agent profile whose rule it is (M8-06), or None: the tenant's."""
 
     @property
     def code(self) -> str:
@@ -211,26 +218,28 @@ class EvidenceGate:
     ) -> tuple[list[GateFailure], str]:
         """The failures, and (when the precision gate ran) the record of what it used, which
         the publish event carries so a past decision can be explained from its own record."""
-        rules = [
-            r
-            for r in document.get("rules", [])
-            if isinstance(r, dict)
-            and isinstance(r.get("id"), str)
-            and r.get("mode", "enforce") == "enforce"
+        owned = [
+            (r, profile)
+            for r, profile in document_rules(document)
+            if isinstance(r.get("id"), str) and r.get("mode", "enforce") == "enforce"
         ]
-        if not rules:
+        if not owned:
             return [], ""
-        counts: dict[str, dict[str, int]] = {}
-        from_escalations: dict[str, dict[str, int]] = {}
-        if self._golden is not None:
-            golden = self._golden.scoped(scope)
-            counts = await golden.label_counts(scope.tenant_id)
-            from_escalations = await golden.escalation_label_counts(scope.tenant_id)
+        counted: dict[str | None, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for _, profile in owned:
+            if self._golden is not None and profile not in counted:
+                golden = self._golden.scoped(scope)
+                counted[profile] = (
+                    await golden.label_counts(scope.tenant_id, profile),
+                    await golden.escalation_label_counts(scope.tenant_id, profile),
+                )
         fingerprints = {s.id: s.fingerprint for s in rule_snapshots(document)}
         live_since = _live_shadow_since(history)
         failures: list[GateFailure] = []
-        for rule in rules:
+        for rule, profile in owned:
             rule_id = rule["id"]
+            counts, from_escalations = counted.get(profile, ({}, {}))
+            whose = "" if profile is None else f" on the golden sets of agent profile {profile!r}"
             total_needed, side_needed = _need(rule.get("severity"))
             for gp in sorted(rule.get("guard_points", [])):
                 by_label = counts.get(gp, {})
@@ -250,10 +259,11 @@ class EvidenceGate:
                         GateFailure(
                             rule_id,
                             "label_counts",
-                            f"{gp}: {allow + block} labelled examples ({block} block, {allow} "
-                            f"allow{esc_note}); an enforcing rule needs {total_needed} with at "
-                            f"least {side_needed} of each",
+                            f"{gp}: {allow + block} labelled examples{whose} ({block} block, "
+                            f"{allow} allow{esc_note}); an enforcing rule needs {total_needed} "
+                            f"with at least {side_needed} of each",
                             gp,
+                            profile=profile,
                         )
                     )
             if rule.get("template_unedited") is True:
@@ -267,7 +277,14 @@ class EvidenceGate:
                         "this rule, as worded now, is not live in the active version (in rule-mode "
                         "shadow, or enforcing with these same thresholds); publish it with rule "
                         "mode shadow, promote that version and let "
-                        "it soak for 72 hours",
+                        "it soak for 72 hours"
+                        + (
+                            ""
+                            if profile is None
+                            else f" (a rule of agent profile {profile!r} is live only while some "
+                            "agent is assigned that profile, or unlisted agents get it)"
+                        ),
+                        profile=profile,
                     )
                 )
             elif now - since < SOAK:
@@ -278,6 +295,7 @@ class EvidenceGate:
                         "shadow_soak",
                         f"live in shadow in the active version since {since.isoformat()}; "
                         f"{hours:.1f} more hours of the 72 are needed",
+                        profile=profile,
                     )
                 )
         records: list[str] = []
@@ -288,8 +306,9 @@ class EvidenceGate:
                     "precision",
                     "no precision source is configured for the evidence gate, so the rule "
                     "can't be shown to meet its precision target",
+                    profile=profile,
                 )
-                for r in rules
+                for r, profile in owned
             )
         else:
             precision_failures, precision_record = await self._precision.precision_gate(
@@ -305,8 +324,9 @@ class EvidenceGate:
                         "regression",
                         "no regression source is configured for the evidence gate, so the "
                         "rule's recall can't be compared with the active version's",
+                        profile=profile,
                     )
-                    for r in rules
+                    for r, profile in owned
                 )
         else:
             regression_failures, regression_record = await self._regression.regression_gate(
@@ -357,7 +377,7 @@ def _live_shadow_since(history: Sequence[PublishEvent]) -> dict[tuple[str, str],
         carried = {
             (s.id, s.fingerprint)
             for s in rules_of.get(event.version, ())
-            if s.mode == "shadow" or version_mode.get(event.version) != "shadow"
+            if not s.idle and (s.mode == "shadow" or version_mode.get(event.version) != "shadow")
         }
         live = {key: live.get(key, event.at) for key in carried}
     return live

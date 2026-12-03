@@ -70,6 +70,23 @@ def test_the_endpoint_table_is_the_design_table_row_for_row():
         ("PUT", "/tools/{name}", Role.GUARDRAIL_ADMIN),
         ("DELETE", "/tools/{name}", Role.GUARDRAIL_ADMIN),
         ("POST", "/tools/{name}/review", Role.GUARDRAIL_REVIEWER),
+        ("GET", "/agents", Role.VIEWER),  # M8-04 step 5
+        ("POST", "/agents", Role.GUARDRAIL_ADMIN),
+        ("GET", "/agents/{agent_id}", Role.VIEWER),
+        ("POST", "/agents/{agent_id}/enable", Role.GUARDRAIL_ADMIN),
+        ("POST", "/agents/{agent_id}/disable", Role.GUARDRAIL_ADMIN),
+        ("POST", "/agents/{agent_id}/sync", Role.GUARDRAIL_ADMIN),
+        ("PUT", "/agents/{agent_id}/caller", Role.GUARDRAIL_ADMIN),
+        ("POST", "/agents/{agent_id}/keys", Role.GUARDRAIL_ADMIN),
+        ("DELETE", "/agents/{agent_id}/keys/{thumbprint}", Role.GUARDRAIL_ADMIN),
+        ("GET", "/agent-changes", Role.VIEWER),
+        ("POST", "/agent-changes/{id}/approve", Role.GUARDRAIL_ADMIN),
+        ("POST", "/agent-changes/{id}/cancel", Role.GUARDRAIL_ADMIN),
+        ("GET", "/known-payees", Role.VIEWER),
+        ("POST", "/known-payees", Role.GUARDRAIL_ADMIN),
+        ("POST", "/known-payees/{id}/approve", Role.GUARDRAIL_ADMIN),
+        ("DELETE", "/known-payees/{id}", Role.GUARDRAIL_ADMIN),
+        ("GET", "/run-store", Role.VIEWER),
         ("GET", "/decisions", Role.AUDITOR),
         ("GET", "/decisions/{request_id}/content", Role.AUDITOR),
         ("GET", "/metrics", Role.VIEWER),
@@ -269,7 +286,7 @@ def test_a_principal_needs_a_subject_and_known_roles():
 def test_every_tenant_endpoint_is_exercised_for_every_role():
     """The parametrised tests above cover this product; keep it from going stale."""
     assert (
-        len(list(itertools.product(TENANT_ENDPOINTS, ALL_ROLES))) == 35 * 4
+        len(list(itertools.product(TENANT_ENDPOINTS, ALL_ROLES))) == 52 * 4
     )  # the role-based tenant routes; the platform ones are below
 
 

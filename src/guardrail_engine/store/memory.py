@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 
 from guardrail_engine.policy.catalog import Catalog
 from guardrail_engine.policy.document import ParsedBundle
+from guardrail_engine.policy.profiles import document_rules
 from guardrail_engine.store.port import (
     UNCHECKED,
     ActivePointerConflictError,
@@ -44,9 +45,7 @@ class MemoryCatalogReferences:
         for row in list(self._store._versions.values()):
             document = json.loads(row.document)
             if ref.startswith("template:"):
-                origins = (
-                    r.get("origin") for r in document.get("rules", []) if isinstance(r, dict)
-                )
+                origins = (r.get("origin") for r, _ in document_rules(document))
                 n += any(o == ref for o in origins)
             else:
                 n += ref in document.get("extends", [])

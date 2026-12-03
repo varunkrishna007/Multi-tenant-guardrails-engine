@@ -27,6 +27,7 @@ class Gateway:
 
     def __init__(self) -> None:
         self.held = False
+        self.hold_shared: bool | None = None  # no shared store
 
     def force_degraded(self, degraded: bool) -> bool:
         changed = degraded != self.held
@@ -92,7 +93,8 @@ async def test_an_operators_hold_is_recorded_first_then_applied_to_every_gateway
     client, key, admin, gateways
 ):
     r = await hold(client, key)
-    assert (r.status_code, r.json()) == (200, {"degraded": True, "changed": True})
+    answer = {"degraded": True, "changed": True, "reaches": "this_process"}
+    assert (r.status_code, r.json()) == (200, answer)
     assert all(g.held for g in gateways.values())
     events = [e for e in await admin.platform.events() if e.action.startswith("provider_")]
     assert [e.action for e in events] == ["provider_degraded_hold"]
@@ -105,12 +107,26 @@ async def test_lifting_it_is_recorded_too_and_a_repeat_changes_nothing(
 ):
     await hold(client, key)
     lifted = await hold(client, key, degraded=False, reason="the provider is back")
-    assert lifted.json() == {"degraded": False, "changed": True}
+    assert lifted.json() == {"degraded": False, "changed": True, "reaches": "this_process"}
     assert not any(g.held for g in gateways.values())
     again = await hold(client, key, degraded=False, reason="checking")
-    assert again.json() == {"degraded": False, "changed": False}
+    assert again.json() == {"degraded": False, "changed": False, "reaches": "this_process"}
     actions = [e.action for e in await admin.platform.events() if e.action.startswith("provider_")]
     assert actions == ["provider_degraded_hold", "provider_degraded_lift", "provider_degraded_lift"]
+
+
+@pytest.mark.parametrize(
+    ("written", "reaches"),
+    [
+        ((True, True), "every_copy"),
+        ((True, False), "this_process"),
+        ((False, False), "this_process"),
+    ],
+)
+async def test_the_answer_says_how_far_the_hold_reaches(client, key, gateways, written, reaches):
+    for gateway, shared in zip(gateways.values(), written, strict=True):
+        gateway.hold_shared = shared
+    assert (await hold(client, key)).json()["reaches"] == reaches
 
 
 async def test_the_status_lists_each_gateway(client, key, gateways):

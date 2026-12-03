@@ -287,7 +287,7 @@ async def test_a_run_that_stops_half_way_is_continued_by_the_next(env):
     runs = 0
     while await env.off.completion(tid) is None:
         runs += 1
-        assert runs < 20
+        assert runs < 2 * len(ALL_TABLES)  # each run finishes at least a batch of one table
         await job(env, batch_size=2, max_batches_per_table=1).run_once()
 
     assert await env.counts(tid) == dict.fromkeys(ALL_TABLES, 0)

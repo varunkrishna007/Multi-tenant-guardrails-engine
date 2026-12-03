@@ -19,6 +19,7 @@ ISSUERS = {
     "authz/authorizer.py",  # AuthzDecision.scope: only on an allowed decision
     "engine/factory.py",  # bootstrap_publish: a platform-operator tool, no request input
     "admin/tool_registry.py",  # RegistryTools: the directory's read of a tenant's accepted tools
+    "signing/adapters/agent_token.py",  # AgentClaims.scope: only after a token verified (M8-04)
 }
 
 

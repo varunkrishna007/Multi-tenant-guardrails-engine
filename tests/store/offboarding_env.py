@@ -57,6 +57,10 @@ def expected(records: int = 3) -> dict[str, int]:
         "tenant_drafts": 1,
         "tenant_candidates": 1,
         "tenant_tools": 2,
+        "tenant_agent_names": 2,
+        "tenant_agent_changes": 1,
+        "agent_runs": 2,
+        "tenant_known_payees": 1,
     }
 
 
@@ -299,6 +303,44 @@ class PgEnv(BaseEnv):
                     f"tool_{i}",
                     HASH,
                 )
+            for i in range(2):
+                await conn.execute(
+                    "INSERT INTO tenant_agent_names (tenant_id, agent_id, name) "
+                    "VALUES ($1, $2, 'claims assistant')",
+                    t,
+                    f"ag_seed{i}",
+                )
+            await conn.execute(
+                "INSERT INTO agent_registrations (tenant_id, agent_id, client_id, caller, "
+                "enabled) VALUES ($1, 'ag_seed0', $2, 'host-only', false) "
+                "ON CONFLICT DO NOTHING",
+                t,
+                f"seed-{t}",
+            )
+            for _ in range(2):
+                await conn.execute(
+                    "INSERT INTO agent_runs (tenant_id, handle_hash, agent_id, run_id, "
+                    "started_at, expires_at) VALUES ($1, $2, 'ag_seed0', $3, 1, 2000000000)",
+                    t,
+                    uuid.uuid4().hex * 2,
+                    f"run_{uuid.uuid4().hex}",
+                )
+            await conn.execute(
+                "INSERT INTO tenant_known_payees (tenant_id, id, payee_hash, key_check, hint, "
+                "status, added_by, added_at) "
+                "VALUES ($1, $2, $3, 'abcd1234', '6819', 'active', 'a#b', now())",
+                t,
+                "kp_" + uuid.uuid4().hex[:24],
+                uuid.uuid4().hex * 2,
+            )
+            await conn.execute(
+                "INSERT INTO tenant_agent_changes (tenant_id, change_id, kind, agent_id, "
+                "caller, thumbprints, base_version, requested_by, requested_at, expires_at, "
+                "status, name) VALUES ($1, $2, 'register', 'ag_seed0', 'host-only', '{}', 0, "
+                "'a#b', now(), now(), 'pending', 'claims assistant')",
+                t,
+                "agc_" + uuid.uuid4().hex[:24],
+            )
             await conn.execute(
                 "INSERT INTO tenant_calibration_targets (tenant_id, block_precision, "
                 "escalate_recall, updated_at, updated_by) VALUES ($1, 0.9, 0.9, now(), 'a#b')",
@@ -371,6 +413,13 @@ class PgEnv(BaseEnv):
                 "operator) VALUES ($1, now(), 'requested', 'a#b', false, false)",
                 t,
             )
+            await conn.execute(
+                "INSERT INTO tenant_known_payee_audit (tenant_id, at, action, actor, entry_id, "
+                "hint, cross_tenant, operator) "
+                "VALUES ($1, now(), 'added', 'a#b', $2, '6819', false, false)",
+                t,
+                "kp_" + "0" * 24,
+            )
 
     async def add_usage(self, tenant_id: str, rows) -> None:
         async with self.owner.acquire() as conn, conn.transaction():
@@ -416,6 +465,7 @@ class PgEnv(BaseEnv):
         "escalation_audit",
         "tenant_approvals",
         "tenant_approval_audit",
+        "tenant_known_payee_audit",
         "tenants",
     )
 

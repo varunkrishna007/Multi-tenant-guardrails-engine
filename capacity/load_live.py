@@ -1,4 +1,5 @@
-"""M3-09 live mode: the plan, the gates and the runner for the three live runs. **Not run.**
+"""M3-09 live mode: the plan, the gates and the runner for the three live runs. Run on 26
+November 2026, the latency run not from a second region: ``docs/m3-09-live-results.md``.
 
     uv run python -m capacity.load_live plan                       # call volume and cost, no calls
     uv run python -m capacity.load_live run --kind latency --out X.jsonl           # a dry run
@@ -822,7 +823,7 @@ async def run_capacity(
             )
         finally:
             await pool.aclose()
-        reports.append(render_markdown(summarise(data)))
+        reports.append(render_markdown(summarise(data), live=live))
     return reports
 
 

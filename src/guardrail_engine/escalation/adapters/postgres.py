@@ -50,7 +50,7 @@ _COLUMNS = (
     "rules, candidate_rules, content_sha256, store_content, retention_mode, content, "
     "content_truncated, "
     "triggered_by, status, "
-    "decision, resolution_reason, resolved_by, resolved_at, label_set_id, label_mode"
+    "decision, resolution_reason, resolved_by, resolved_at, label_set_id, label_mode, agent_id"
 )
 
 
@@ -80,6 +80,7 @@ def _item(row: Any) -> EscalationItem:
         resolved_at=row["resolved_at"],
         label_set_id=row["label_set_id"],
         label_mode=row["label_mode"],
+        agent_id=row["agent_id"],
     )
 
 
@@ -130,14 +131,15 @@ class _ScopedPostgresEscalations:
             row = await conn.fetchrow(
                 "INSERT INTO escalation_items (tenant_id, id, request_id, guard_point, created_at, "
                 "target, reason, bundle_version, rules, content_sha256, store_content, content, "
-                "content_truncated, triggered_by, retention_mode, candidate_rules) "
+                "content_truncated, triggered_by, retention_mode, candidate_rules, agent_id) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14, $15, "
-                "$16::jsonb) "
+                "$16::jsonb, $17) "
                 "ON CONFLICT (tenant_id, id) DO NOTHING RETURNING seq",
                 item.tenant_id, item.id, item.request_id, item.guard_point, item.created_at,
                 item.target, item.reason, item.bundle_version, _rules_json(item),
                 item.content_sha256, item.store_content, item.content, item.content_truncated,
                 item.triggered_by, item.retention_mode, json.dumps(list(item.candidate_rules)),
+                item.agent_id,
             )  # fmt: skip
         return row is not None
 

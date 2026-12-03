@@ -5,9 +5,13 @@ is never edited, so a test run or a regression gate that cites ``set_id`` and ``
 means the same examples. The hash covers the canonical JSON of the examples.
 
 An upload is a JSON object ``{"name": ..., "examples": [{"id", "guard_point", "label",
-"content"}]}``, read strictly (duplicate members, ``NaN`` and unknown fields are errors) and
-checked whole: every problem is reported together and nothing is stored if any row fails.
+"content"}], "profile"?: ...}``, read strictly (duplicate members, ``NaN`` and unknown fields are
+errors) and checked whole: every problem is reported together and nothing is stored if any row
+fails.
 
+* **A set may belong to an agent profile** (M8-06). Its examples are evidence for that
+  profile's own rules and for nothing else; a set with no profile is evidence for the tenant's
+  rules and no profile's. Like the examples, it never changes.
 * ``label`` is ``allow`` or ``block``; ``guard_point`` is one of the five; ids are unique in the
   set. Content is at most :data:`MAX_EXAMPLE_CHARS` characters, a set at most
   :data:`MAX_EXAMPLES` examples, a tenant at most :data:`MAX_SETS` sets.
@@ -39,7 +43,11 @@ from guardrail_engine.authz.authorizer import AuthzDecision
 from guardrail_engine.authz.model import Principal
 from guardrail_engine.policy.canonical import sha256_of
 from guardrail_engine.policy.json_document import parse_json_text
-from guardrail_engine.policy.schema import GUARD_POINTS
+from guardrail_engine.policy.schema import (
+    GUARD_POINTS,
+    PROFILE_NAME_PATTERN,
+    RESERVED_PROFILE_NAMES,
+)
 from guardrail_engine.store.port import ScopeMismatchError
 from guardrail_engine.tenant_scope import TenantScope
 
@@ -69,7 +77,7 @@ MAX_NAME_CHARS = 80
 SET_ID_PREFIX = "gs_"
 GOLDEN_ID = re.compile(r"gs_[0-9a-f]{16}")
 _EXAMPLE_FIELDS = {"id", "guard_point", "label", "content"}
-_REQUEST_FIELDS = {"name", "examples"}
+_REQUEST_FIELDS = {"name", "examples", "profile"}
 _NAME_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._-")
 
 
@@ -99,6 +107,8 @@ class GoldenSetInfo:
     """Per guard point, the examples by label: ``{"output": {"allow": 3, "block": 2}}``."""
     quarantined: tuple[tuple[str, tuple[str, ...]], ...] = ()
     """The quarantined rows, as ``(example id, views)``. These are never sent."""
+    profile: str | None = None
+    """The agent profile whose rules the set is evidence for (M8-06), or None: the tenant's."""
 
     @property
     def total(self) -> int:
@@ -171,13 +181,18 @@ class GoldenStore(Protocol):
 
     async def get(self, tenant_id: str, set_id: str) -> GoldenSetInfo | None: ...
 
-    async def label_counts(self, tenant_id: str) -> dict[str, dict[str, int]]:
+    async def label_counts(
+        self, tenant_id: str, profile: str | None = None
+    ) -> dict[str, dict[str, int]]:
         """For the evidence gate (R1): per guard point, how many examples carry each label,
-        over all the tenant's sets, de-duplicated by content within a guard point, leaving out
-        quarantined rows and any content that carries both labels."""
+        over the sets of ``profile`` (None: those of no profile), de-duplicated by content
+        within a guard point, leaving out quarantined rows and any content that carries both
+        labels."""
         ...
 
-    async def escalation_label_counts(self, tenant_id: str) -> dict[str, dict[str, int]]:
+    async def escalation_label_counts(
+        self, tenant_id: str, profile: str | None = None
+    ) -> dict[str, dict[str, int]]:
         """Like :meth:`label_counts`, over the sets made from resolved escalations alone (M4-05).
         The evidence gate shows it beside the total, so a tenant can see how many of its counts
         come from escalation labels."""
@@ -280,17 +295,25 @@ class _ScopedMemoryGolden:
         found = self._store._sets.get((tenant_id, set_id))
         return None if found is None else found[0]
 
-    async def label_counts(self, tenant_id: str) -> dict[str, dict[str, int]]:
-        return await self._counts(tenant_id, escalation_only=False)
+    async def label_counts(
+        self, tenant_id: str, profile: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        return await self._counts(tenant_id, profile, escalation_only=False)
 
-    async def escalation_label_counts(self, tenant_id: str) -> dict[str, dict[str, int]]:
-        return await self._counts(tenant_id, escalation_only=True)
+    async def escalation_label_counts(
+        self, tenant_id: str, profile: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        return await self._counts(tenant_id, profile, escalation_only=True)
 
-    async def _counts(self, tenant_id: str, *, escalation_only: bool) -> dict[str, dict[str, int]]:
+    async def _counts(
+        self, tenant_id: str, profile: str | None, *, escalation_only: bool
+    ) -> dict[str, dict[str, int]]:
         self._check(tenant_id)
         labels: dict[tuple[str, str], set[str]] = {}
         for (tid, _), (info, examples) in self._store._sets.items():
-            if tid != tenant_id or (escalation_only and not info.is_escalation_label):
+            if tid != tenant_id or info.profile != profile:
+                continue
+            if escalation_only and not info.is_escalation_label:
                 continue
             for e in examples:
                 if not e.quarantined:
@@ -338,9 +361,10 @@ def examples_hash(examples: tuple[GoldenExample, ...]) -> str:
     )
 
 
-def parse_upload(body: bytes) -> tuple[str, tuple[GoldenExample, ...]]:
-    """Read and check an upload, strictly and whole. Raises :class:`DraftInvalidError` with
-    every problem (codes ``golden.*``)."""
+def parse_upload(body: bytes) -> tuple[str, tuple[GoldenExample, ...], str | None]:
+    """Read and check an upload, strictly and whole: the name, the examples and the agent
+    profile, if it names one. Raises :class:`DraftInvalidError` with every problem (codes
+    ``golden.*``)."""
     doc, problems = parse_json_text(body)
     if problems:
         raise DraftInvalidError([DraftError(str(p.code), p.path, p.message) for p in problems])
@@ -364,6 +388,13 @@ def parse_upload(body: bytes) -> tuple[str, tuple[GoldenExample, ...]]:
         or not set(name) <= _NAME_ALLOWED
     ):
         bad("name", "$.name", f"1 to {MAX_NAME_CHARS} letters, digits, spaces, '.', '_' or '-'")
+    profile = doc.get("profile")
+    if profile is not None and (
+        not isinstance(profile, str)
+        or not PROFILE_NAME_PATTERN.fullmatch(profile)
+        or profile in RESERVED_PROFILE_NAMES
+    ):
+        bad("profile", "$.profile", "an agent profile's name")
     raw = doc.get("examples")
     rows: list[GoldenExample] = []
     if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_EXAMPLES:
@@ -406,7 +437,7 @@ def parse_upload(body: bytes) -> tuple[str, tuple[GoldenExample, ...]]:
                 rows.append(GoldenExample(eid, gp, label, content, views))
     if errors:
         raise DraftInvalidError(errors)
-    return name, tuple(rows)
+    return name, tuple(rows), profile
 
 
 class GoldenService:
@@ -439,8 +470,8 @@ class GoldenService:
                     )
                 ]
             )
-        name, examples = parse_upload(body)
-        return await self._create(scope, decision, principal, name, examples)
+        name, examples, profile = parse_upload(body)
+        return await self._create(scope, decision, principal, name, examples, profile=profile)
 
     async def import_examples(
         self,
@@ -474,6 +505,7 @@ class GoldenService:
         examples: tuple[GoldenExample, ...],
         *,
         set_id: str | None = None,
+        profile: str | None = None,
     ) -> GoldenSetInfo:
         counts: dict[str, dict[str, int]] = {}
         for e in examples:
@@ -492,6 +524,7 @@ class GoldenService:
                 for i, e in enumerate(examples)
                 if e.quarantined
             ),
+            profile=profile,
         )
         event = GoldenAuditEvent(
             at=info.created_at,
@@ -517,6 +550,7 @@ class GoldenService:
         label: str,
         content: str | None,
         content_sha256: str | None,
+        profile: str | None = None,
     ) -> tuple[GoldenSetInfo, str]:
         """The golden label of a resolved escalation (M4-05, R3). Returns the set and its mode,
         ``content`` or ``hash_only``.
@@ -527,7 +561,7 @@ class GoldenService:
         stored quarantined (view ``hash_only``) so it is never sent to the model and never
         counted as evidence. A row with content goes through the harm-vocabulary tripwire like
         any upload: a hit stores it quarantined and it is never sent. A ``content`` over the
-        example limit is stored as a placeholder.
+        example limit is stored as a placeholder. ``profile`` (M8-06): the set's agent profile.
 
         Authorised against ``endpoint`` (the resolve route), which is where the actor came
         from. Class A: the set's audit event (actor, set, hash, size) is written with it."""
@@ -572,6 +606,7 @@ class GoldenService:
                 ESCALATION_SET_PREFIX + item_id[:60],
                 (row,),
                 set_id=set_id,
+                profile=profile,
             )
         except GoldenSetExistsError:  # a concurrent resolve of the same item made it first
             found = await store.get(scope.tenant_id, set_id)

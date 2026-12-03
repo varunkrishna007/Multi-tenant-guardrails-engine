@@ -78,6 +78,12 @@ class CheckContext:
     the list, is blocked. So is content that is a JSON object naming a different tool, in a
     top-level ``"tool"`` member (rule ``tool_mismatch``). Ignored at
     other guard points."""
+    typed_by_user: bool = False
+    """At ``input`` only (M6-04 step 4): the runtime says ``content`` is **what the user typed**
+    and nothing else. If the check is allowed, the payees in it count as named by the user in
+    its run. Taken only from a check whose verified context names a run, which a host-only agent
+    has and a model agent can't; ignored otherwise. Never for an upload, a memory, retrieved
+    history or anything a tool returned: the host sets it only for the user's own message."""
 
 
 def context_item_problem(item: object) -> str | None:
