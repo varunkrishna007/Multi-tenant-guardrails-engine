@@ -304,7 +304,8 @@ def latency_and_tokens(
 
     out = [
         f"> **Not like for like.** {names[0]}'s times are the hosted API's. {names[1]}'s are one "
-        "rented GPU reached through an SSH tunnel, one request per rule in parallel, each check "
+        "rented GPU serving only this run (the runner on the same machine), one request per rule "
+        "in parallel, each check "
         "run alone. They say nothing about either model on its own hardware.",
         "",
         "| Time (ms) | Checks | p50 | p95 | p99 |", "|---|---|---|---|---|",
@@ -406,8 +407,8 @@ def build_report(
         f"Both run through the same engine, rows, rules, pack versions and thresholds; only the "
         f"decision model differs. **The thresholds were calibrated on {names[0]}'s "
         f"probabilities**, so the decisions favour it: the threshold-free ranking is the fairer "
-        f"comparison of the models. {names[1]}'s latency is one rented GPU reached through an SSH "
-        f"tunnel; {names[0]}'s is the hosted API.", "",
+        f"comparison of the models. {names[1]}'s latency is one rented GPU serving only this "
+        f"run, with the runner on the same machine; {names[0]}'s is the hosted API.", "",
     ]  # fmt: skip
     for spec in SETS:
         if sets and spec.name not in sets:

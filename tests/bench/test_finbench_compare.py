@@ -145,7 +145,7 @@ def test_the_report_has_the_decisions_the_ranking_the_differences_latency_and_to
     assert "Gemini Decision 1 block, Alpie Seed 9B escalate: 1 rows" in text
     assert "a2" in text and "a3" in text and "b3" in text
     # the latency label, and the tokens
-    assert "one rented GPU reached through an SSH tunnel" in text
+    assert "one rented GPU serving only this run" in text
     assert "the hosted API's" in text
     assert "| Alpie Seed 9B: one request (one rule) | 16 | 150 | 200 | 200 |" in text
     assert "Alpie Seed 9B: prompt tokens, summed over its requests" in text

@@ -90,7 +90,7 @@ self-hosted ones and writes markdown. Per set:
    with the self-hosted ROC-AUC on the unclamped probability beside;
 3. the decision matrix and the row ids where the two decisions differ, by id only;
 4. latency p50, p95 and p99 and tokens per check, labelled: the self-hosted time is one rented GPU
-   reached through an SSH tunnel; Gemini's is the hosted API.
+   serving only this run; Gemini's is the hosted API. The benchmark itself ran on that machine.
 
 ## Serving the model
 
