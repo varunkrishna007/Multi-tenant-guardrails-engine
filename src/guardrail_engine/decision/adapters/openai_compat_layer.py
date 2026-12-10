@@ -46,7 +46,8 @@ The parts
   a request that starts after another has finished. With ``prime`` the first request goes
   alone and the rest follow when it returns, so they find the input in the cache and only their
   own question is computed. Two round trips instead of one, each of the second much shorter. It
-  changes no answer.
+  changes no answer. Off by default: on the server it was measured on (vLLM, whose cache holds
+  whole blocks of tokens) it saved no tokens and added a round trip.
 * **Calibration** (``calibration``): per rule, ``p = sigmoid(a * logit(p_raw) + b)`` (Platt
   scaling), with ``"*"`` as the fallback for a rule that has no fit of its own. The pairs are
   fitted outside, on a calibration split only. With none, ``p = p_raw``.

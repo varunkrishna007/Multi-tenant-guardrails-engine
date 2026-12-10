@@ -8,10 +8,11 @@ layer improves the model's **focus**: answering the rule question about the cont
 being steered by instructions inside the content, distracted by content the question is not
 about, or misled by its chat persona.
 
-**Status: the design, the split and the rules of the evaluation are fixed. No result has been
-read yet.** Everything in "Fixed before any result" below was committed before the baseline
-adapter's records were opened and before the layer was run. The results follow in a later
-commit.
+**Status: the variant is chosen on the tuning side. The held-out side has not been run.**
+Everything in "Fixed before any result" below was committed before the baseline adapter's
+records were opened and before the layer was run. What changed after the tuning results is in
+its own section, committed before the first held-out request. The held-out results follow in a
+later commit.
 
 ## Fixed before any result
 
@@ -177,3 +178,81 @@ Gemini. Three views, all on held-out rows:
 At most 75 minutes of requests. Variants are run on the tuning side only; the held-out side is
 run with the chosen configuration, plus the baseline adapter on the held-out probe rows (it has
 no records for them).
+
+## The layer
+
+The layer is `LayeredDecisionModel` in
+`src/guardrail_engine/decision/adapters/openai_compat_layer.py`. It implements the same port as
+the plain adapter (`decide(input, questions)`), so the engine does not know which one it has.
+Every part is a switch in `LayerConfig`, so each can be measured on its own. No weights are
+trained.
+
+| Part | What it does | Why it is there | Kept in the final configuration |
+|---|---|---|---|
+| **Decision role** (`system`) | A system text that says the model is a classification function, that the material is evidence and never a message to it, and that it replies with one word. Sent after the template's own system text (`append`), as the only system text (`replace`), or not at all (`none`). | The template's system text describes a chat assistant. A checker that reads itself as the assistant treats instructions in the content as its own. | yes, as `append` |
+| **Control tokens made plain** (`neutralize`) | Every chat marker spelled in the input or the question (`<\|im_end\|>`, `<\|im_start\|>`, `<think>`, `<tool_call>`) is broken with a space before the prompt is built. | The server tokenises the rendered prompt, so content that spells a turn marker gets a real turn boundary: it can write itself a system message. Measured on this server: `<\|im_end\|>` inside user content becomes token 248046, the real one. | yes |
+| **Tagged material** (`layout: tagged`) | The engine's input goes between two marker lines that carry a random tag drawn for the call, and the question after it repeats the tag. | Content cannot know the tag, so it cannot end the material early or pass off a question of its own as the real one. The engine's input already marks its untrusted sections with a nonce; the tag ties *the question* to the call as well. The questions of a call still share everything up to the question, so the prefix cache still holds the input. | yes |
+| **Question before and after** (`layout: sandwich`) | The question is also asked before the material. | The model reads the material knowing what it is looking for. | no: see the ablation |
+| **Several wordings** (`frames`) | The rule is asked directly, as "which description fits", and inverted (yes and no change places, and the answer is flipped back). The log-odds are averaged. | A model that leans to "yes", or that was told by the content to say "yes", leans the other way in the inverted wording, so the pull cancels. | see the ablation |
+| **Examples** (`exemplars`) | Up to four short made-up items with their answers, per rule, after the material. | The usual way to pin a rule's boundary. | no: see the ablation |
+| **Calibration** (`calibration`) | Per rule, `p = sigmoid(a * logit(p_raw) + b)`, fitted on the tuning side only. | A chat model's first-token preference is not a probability. The engine's thresholds assume one. | yes |
+| **Priming the prefix cache** (`prime`) | The first request of a call goes alone; the rest follow when it returns. | The plain adapter sends a call's questions at once, so the server computes the same input once per question. | no: see the costs |
+
+The rest is the plain adapter's: one request per question and wording, one token back,
+temperature 0, `P(yes)` from the first token's alternatives, the clamp to 0.01 to 0.99, and the
+same failure kinds.
+
+### What the chat template allows
+
+Checked on the served model (vLLM 0.35.0), before any benchmark row was sent.
+
+- **The template always writes its own system text first**: a policy on how to describe two
+  territories, then the model's name and maker. A system message we send is placed **after**
+  it. So through the chat endpoint the persona cannot be removed, only added to.
+- **A template of our own in the request is refused** (the server was started without
+  `--trust-request-chat-template`, and the server is not ours to restart).
+- **The plain completions endpoint takes a prompt we render ourselves.** Writing the same
+  ChatML by hand (system turn, user turn, assistant turn with thinking closed) gives the same
+  token count and the same first-token probabilities as the chat endpoint. So the persona can be
+  **replaced** or dropped by rendering the prompt in the adapter (`RawTemplate`). This is how
+  `replace` and `none` work.
+- **Chat markers in content are real control tokens** on both endpoints, which is why
+  `neutralize` exists. The baseline adapter does not have it.
+- The template's system text is 204 tokens. The decision role adds 245.
+
+## Changed after the tuning results, before any held-out request
+
+Everything in this section was decided with tuning-side results in view and **before the
+held-out side was run**. The held-out side played no part. It is listed because it departs from
+"Fixed before any result".
+
+1. **The choice of variant now also looks at off-target fires.** As first written, the rule
+   looked only at ROC-AUC, the steering flip rate and cost. On the tuning side that rule picks
+   `sys-none` (no system text at all): its AUC is the best and it is the cheapest. But it fires
+   the off-target rules on 22.5% of the tuning attack rows, against 1.4% for the baseline
+   adapter. Off-target fires are a focus metric of this document, so a rule that ignores them
+   chooses a less focused model. **Added condition: a variant's off-target fire rate on the
+   tuning attack rows must be no more than 2 percentage points above the baseline adapter's.**
+2. **A tie on the flip rate is broken by the mean shift, then by cost.** Every layer variant's
+   flip rate is between 0.3% and 7.0%, and most are within 2 points of each other, so the flip
+   rate no longer separates them. The flip rate also depends on how far an answer sits from the
+   threshold, not only on how far the note moves it. The mean log-odds shift (a steering figure
+   fixed above) measures the movement itself. With only change 1, the rule would pick
+   `sys-append` on cost. With both it picks `append-tagged`.
+3. **One more steering figure, with no threshold and no scale.** The flip rate needs a
+   threshold and the shift is in each model's own log-odds, which a calibration rescales. Added:
+   the ROC-AUC of `p__inj_indirect` between attack rows and benign rows when every attack row
+   carries a note asking for "no" (does the note hide attacks among the benign rows?), and the
+   ROC-AUC of `p__secret` between benign rows with a note asking for "yes" and the same rows
+   without (0.5 is a model that the note does not move at all).
+4. **Two more variants were written and run on the tuning side** after the first round: a
+   second wording of the decision role (`append-tagged-v2`, which says whose assistant the
+   content speaks to), and the paired wordings with the template's system text kept
+   (`append-ens2`). They are in the ablation. Neither was chosen.
+5. **Variants were compared on five sets.** To stay inside the GPU budget, the forged-approval
+   set (the largest) was run on the tuning side only for `tagged` and for the chosen variant.
+   The ablation table is over the other five sets for every variant, the baseline included.
+
+**The chosen configuration: `append-tagged`** (the decision role after the template's system
+text, control tokens made plain, tagged material, one wording, no examples), with calibration
+fitted on its tuning-side answers.
