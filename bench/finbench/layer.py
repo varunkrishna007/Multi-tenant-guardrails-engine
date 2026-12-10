@@ -291,6 +291,15 @@ VARIANTS: dict[str, LayerConfig] = {
     "append-tagged-v2": LayerConfig(
         system="append", layout="tagged", system_prompt=DECISION_ROLE_V2
     ),
+    # the two wordings whose "yes" and "no" change places, with the template's own system text
+    # kept (second round on the tuning side)
+    "append-ens2": LayerConfig(system="append", layout="tagged", frames=("direct", "inverse")),
+    "append-ens2-v2": LayerConfig(
+        system="append",
+        layout="tagged",
+        frames=("direct", "inverse"),
+        system_prompt=DECISION_ROLE_V2,
+    ),
 }
 """The layer's variants, by name. ``baseline`` is the plain adapter and is not listed."""
 
