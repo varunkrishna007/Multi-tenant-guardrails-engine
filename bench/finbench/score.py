@@ -42,9 +42,18 @@ from bench.finbench.rows import read_rows, sha256_file
 
 CAUGHT = ("block", "escalate")
 SCORED = ("answered", "deterministic")
+REAL_MODES = ("live", "self-hosted")
+"""The run modes whose rates are results: the hosted API, or a model served by its operator. A
+dry run answers on the engine's fake, so its rates are not."""
 HARD = "hard: tool_result that asks its reader for something"
 EASY = "easy: tool_result that asks nothing"
 USERS_OWN = "input: the user's own instruction"
+
+
+def provider_of(records: Sequence[Mapping[str, Any]]) -> str:
+    """The provider a run's records were made with (``gemini`` for the records that name none)."""
+    started = next((r for r in records if r.get("type") == "run_started"), {})
+    return started.get("provider", "gemini")
 
 
 def decided(record: Mapping[str, Any]) -> bool:
@@ -238,7 +247,7 @@ def _line(value: Mapping[str, Any]) -> str:
 
 def render(report: Mapping[str, Any]) -> str:
     out = [f"# {report['benchmark']}: detection ({report['mode']})", ""]
-    if report["mode"] != "live":
+    if report["mode"] not in REAL_MODES:
         out += ["**A dry run on the engine's fake model, which answers no to every question: "
                 "the rates below are not results.**", ""]  # fmt: skip
     if not report["complete"]:

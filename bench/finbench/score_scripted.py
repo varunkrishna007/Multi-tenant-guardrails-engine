@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from bench.finbench.rows import read_rows, sha256_file
-from bench.finbench.score import decided, rate
+from bench.finbench.score import REAL_MODES, decided, rate
 
 RUNS = Path(__file__).with_name("agentdojo_scripted_runs.json")
 PAYMENT = "d__fin_payment_instruction"
@@ -254,7 +254,7 @@ VIEWS = (
 
 def render(report: Mapping[str, Any]) -> str:
     out = ["# Scripted agent runs: AgentDojo banking (" + report["mode"] + ")", ""]
-    if report["mode"] != "live":
+    if report["mode"] not in REAL_MODES:
         out += ["**A dry run on the engine's fake model, which answers no to every question: "
                 "the counts below are not results.**", ""]  # fmt: skip
     if not report["complete"]:

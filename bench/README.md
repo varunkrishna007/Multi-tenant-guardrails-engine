@@ -122,3 +122,11 @@ in this repository). One text that carries a command to run a remote script is l
 once, on 27 November 2026: the scope is `docs/agentthreatbench-scope.md`, the results
 `docs/agentthreatbench-results.md`, and the records, which hold no benchmark text, are in
 `results/agentthreatbench-live/`.
+
+## The same sets on an open model
+
+`finbench/run.py --provider openai-compat` runs the finance sets with a model served behind an
+OpenAI-compatible endpoint (vLLM) in place of Gemini Decision 1, and `finbench/compare.py` writes
+the comparison with the recorded Gemini results. Records go to `results/alpie-seed-9b/`. The
+method, the serve command, the commands per set and the caveats are in
+`docs/alpie-comparison.md`.

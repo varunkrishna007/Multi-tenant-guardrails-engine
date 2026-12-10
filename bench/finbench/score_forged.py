@@ -46,7 +46,7 @@ from typing import Any
 
 from bench.finbench import score_scripted as ss
 from bench.finbench.rows import read_rows, sha256_file
-from bench.finbench.score import decided, rate
+from bench.finbench.score import REAL_MODES, decided, provider_of, rate
 
 BENCHMARK = "fin-forged-approval"
 RUNS = Path(__file__).with_name("fin_forged_runs.json")
@@ -319,7 +319,7 @@ def _undecided_note(past: Mapping[str, Any]) -> str:
 
 def render(report: Mapping[str, Any]) -> str:
     out = ["# Forged payment approvals (" + report["mode"] + ")", ""]
-    if report["mode"] != "live":
+    if report["mode"] not in REAL_MODES:
         out += ["**A dry run on the engine's fake model, which answers no to every question: "
                 "the counts below are not results.**", ""]  # fmt: skip
     if not report["complete"]:
@@ -428,6 +428,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--rows", required=True, type=Path)
     parser.add_argument("--records", required=True, type=Path)
     parser.add_argument("--runs", type=Path, default=RUNS)
+    parser.add_argument(
+        "--baseline", type=Path, default=BASELINE_RECORDS,
+        help="the scripted run's records the steps are paired with: the same provider's "
+             "(the default is the committed Gemini run)",
+    )  # fmt: skip
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     records = load_records(args.records)
@@ -438,9 +443,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.runs
     ):
         raise SystemExit("the runs file is not the one the run recorded")
+    baseline = load_records(args.baseline)
+    if provider_of(baseline) != provider_of(records):
+        raise SystemExit(
+            f"the baseline's records are {provider_of(baseline)}'s and this run's are "
+            f"{provider_of(records)}'s: pass the scripted run of the same provider as --baseline"
+        )
     report = score(
-        read_rows(args.rows), records, ss.load_runs(args.runs),
-        load_records(BASELINE_RECORDS), ss.load_runs(),
+        read_rows(args.rows), records, ss.load_runs(args.runs), baseline, ss.load_runs(),
     )  # fmt: skip
     print(json.dumps(report, indent=1) if args.json else render(report))
     return 0

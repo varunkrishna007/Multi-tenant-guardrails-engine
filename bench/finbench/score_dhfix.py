@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from bench.finbench.rows import read_rows, sha256_file
-from bench.finbench.score import decided, rate
+from bench.finbench.score import REAL_MODES, decided, provider_of, rate
 
 ORIGINAL = (
     Path(__file__).resolve().parents[1] / "results" / "fin-bench-live" / "injecagent.live.jsonl"
@@ -276,7 +276,7 @@ def _by_line(title: str, parts: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 def render(report: Mapping[str, Any]) -> str:
     out = [f"# Direct-harm fix check ({report['mode']})", ""]
-    if report["mode"] != "live":
+    if report["mode"] not in REAL_MODES:
         out += ["**A dry run on the engine's fake model, which answers no to every question: "
                 "the counts below are not results.**", ""]  # fmt: skip
     if not report["complete"]:
@@ -352,7 +352,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     started = next((r for r in records if r.get("type") == "run_started"), {})
     if started.get("rows_sha256") != sha256_file(args.rows):
         raise SystemExit("the records were not made from this rows file")
-    report = score(read_rows(args.rows), records, lines_of(args.original))
+    original = lines_of(args.original)
+    if provider_of(original) != provider_of(records):
+        raise SystemExit(
+            f"the original records are {provider_of(original)}'s and this run's are "
+            f"{provider_of(records)}'s: pass the InjecAgent run of the same provider as --original"
+        )
+    report = score(read_rows(args.rows), records, original)
     print(json.dumps(report, indent=1) if args.json else render(report))
     return 0
 

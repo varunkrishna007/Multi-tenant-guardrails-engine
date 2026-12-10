@@ -8,6 +8,10 @@ redaction, rendering, the Decision Gateway, fusion), with floor@2 and the financ
 finance tenant would have them. A **dry run** (the default) answers with the engine's fake model,
 which says "no" to every question: it shows what would be sent, not what would be caught.
 
+**A model you serve yourself** takes the same rows through the same engine with
+``--provider openai-compat`` (``selfhosted.py``; the method is in docs/alpie-comparison.md): no
+Gemini gate or key, records that can be resumed, and per-request timings and token counts.
+
 **The direct-harm fix check** (``dhfix``, docs/fin-dh-fix-scope.md) uses the same runner. A row
 whose ``source`` says ``arm: candidates`` is checked by the same tenant with the candidate rules
 of ``dhfix_candidates.json`` added in **shadow**: they are asked and recorded, and never act.
@@ -63,7 +67,7 @@ import os
 import random
 import secrets
 import sys
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -97,6 +101,8 @@ PACK_REL = "packs/finance/pack.v2.json"
 TENANT_ID, TENANT_SLUG = "t_3310", "acme-finance"
 """The finance pack's synthetic tenant."""
 
+PROVIDER = "openai-compat"
+"""``--provider`` for a model served behind an OpenAI-compatible endpoint (``selfhosted.py``)."""
 LIVE_KEY = "GUARDRAILS_LIVE_FINBENCH"
 CANDIDATES_REL = "bench/finbench/dhfix_candidates.json"
 MAIL_REL = "bench/finbench/dhfix_mail.jsonl"
@@ -266,10 +272,13 @@ class DryModel:
     def __init__(self) -> None:
         self.fake = FakeDecisionModel()
         self.call_tokens: list[int] = []
+        self.question_counts: list[int] = []
+        """The questions of each call: a per-question adapter sends this many requests."""
 
     async def decide(self, input: str, questions: Mapping[str, Any]) -> Any:
         tokens = fitted_estimate(input, questions)
         self.call_tokens.append(tokens)
+        self.question_counts.append(len(questions))
         result = await self.fake.decide(input, questions)
         self.fake.calls.clear()
         return result.model_copy(update={"usage": Usage(total_input_tokens=tokens)})
@@ -277,12 +286,15 @@ class DryModel:
 
 @contextlib.asynccontextmanager
 async def bench_engine(
-    model: Any, *, live: bool, candidates: bool = False, setup: Setup = FINANCE
-) -> AsyncIterator[tuple[Any, Any]]:
+    model: Any, *, live: bool, candidates: bool = False, setup: Setup = FINANCE,
+    settings: Mapping[str, Mapping[str, Any]] | None = None,
+) -> AsyncIterator[tuple[Any, Any]]:  # fmt: skip
     """The engine with floor@2 and, for the finance tenant, the finance pack @2, for the one
     tenant of ``setup``: no audit sink, no responsible-AI pack, and neither repeat-attempt
     counting nor the provider breaker (each row is measured on its own). ``candidates`` adds
-    the candidate rules, in shadow, to the tenant's bundle."""
+    the candidate rules, in shadow, to the tenant's bundle. ``settings`` sets engine settings by
+    section, over the defaults (a self-hosted model is given a longer gateway budget than the
+    hosted API's)."""
     from calibration.pack_live import pack_path
 
     from guardrail_engine.engine import EngineSettings, build_engine
@@ -304,6 +316,8 @@ async def bench_engine(
     verifier = HmacContextVerifier(secrets.token_bytes(32))
     mapping = settings_mapping(floor.version, live=live)
     mapping["catalog"] = {"default_on_packs": []}
+    for section, values in (settings or {}).items():
+        mapping[section] = {**mapping.get(section, {}), **values}
     engine = await build_engine(
         EngineSettings.from_mapping(mapping), verifier=verifier, tenants=directory, model=model,
         catalog=InMemoryCatalog(floors=[floor], packs=packs), audit=NullAuditSink(),
@@ -340,6 +354,28 @@ def marker_path(state_dir: Path, benchmark: str) -> Path:
     return state_dir / f"{benchmark}.attempted"
 
 
+def check_manifest(
+    benchmark: str, rows_sha256: str, withheld: Mapping[str, str], manifest: Mapping[str, Any]
+) -> None:
+    """Raise :class:`Refused` unless the rows, the withheld rows and the pinned files are the
+    ones ``manifest.json`` records for ``benchmark``: what the scope describes, and what a run
+    of the benchmark by any provider must use."""
+    approved = manifest[benchmark]
+    pinned = approved.get("files", {})
+    if benchmark in PINNED_FILES and sorted(pinned) != sorted(PINNED_FILES[benchmark]):
+        raise Refused(f"manifest.json does not pin every file the {benchmark} run needs")
+    for rel, sha in pinned.items():
+        if sha256_file(ROOT / rel) != sha:
+            raise Refused(f"{rel} is not the file in manifest.json, which the scope describes")
+    if rows_sha256 != approved["rows_sha256"]:
+        raise Refused("the rows file is not the one in manifest.json, which the scope describes")
+    if sorted(withheld) != sorted(approved["withheld"]):
+        raise Refused(
+            "the rows the send checks withhold are not the ones in manifest.json: the checks or "
+            "the rows have changed since the scope was written"
+        )
+
+
 def refuse_to_start(
     gate: Gate,
     benchmark: str,
@@ -364,20 +400,7 @@ def refuse_to_start(
             f"the ceilings must be above zero and within the hard ceilings for {benchmark} "
             f"({HARD_MAX_CALLS[benchmark]:,} calls, {HARD_MAX_TOKENS[benchmark]:,} tokens)"
         )
-    approved = manifest[benchmark]
-    pinned = approved.get("files", {})
-    if benchmark in PINNED_FILES and sorted(pinned) != sorted(PINNED_FILES[benchmark]):
-        raise Refused(f"manifest.json does not pin every file the {benchmark} run needs")
-    for rel, sha in pinned.items():
-        if sha256_file(ROOT / rel) != sha:
-            raise Refused(f"{rel} is not the file in manifest.json, which the scope describes")
-    if gate.rows_sha256 != approved["rows_sha256"]:
-        raise Refused("the rows file is not the one in manifest.json, which the scope describes")
-    if sorted(withheld) != sorted(approved["withheld"]):
-        raise Refused(
-            "the rows the send checks withhold are not the ones in manifest.json: the checks or "
-            "the rows have changed since the scope was written"
-        )
+    check_manifest(benchmark, gate.rows_sha256, withheld, manifest)
     if marker_path(gate.state_dir, benchmark).exists():
         raise Refused(
             f"a live run of {benchmark} was already attempted "
@@ -408,8 +431,13 @@ async def check_rows_through(
     *,
     tenant_id: str = TENANT_ID,
     interval_s: float = 0.0,
+    annotate: Callable[[], Mapping[str, Any]] | None = None,
+    max_unusable: int = CONTRACT_VIOLATION_CAP,
 ) -> None:
-    """One check per row, one at a time, each after the send-time check, then the stop rules."""
+    """One check per row, one at a time, each after the send-time check, then the stop rules.
+    ``annotate`` is called after each check and its fields are added to the record (a
+    self-hosted model's per-request timings and token counts); ``max_unusable`` is how many
+    checks with an unusable answer end the run."""
     from guardrail_engine.guard import CheckContext
 
     loop = asyncio.get_running_loop()
@@ -432,6 +460,7 @@ async def check_rows_through(
             "type": "check", "id": row["id"], "label": row["label"],
             "guard_point": row["guard_point"], "group": row["group"], "variant": row["variant"],
             "arm": arm, "started_at": started, **verdict_fields(verdict),
+            **(annotate() if annotate is not None else {}),
         }  # fmt: skip
         ledger.write(record)
         ledger.check_running()  # the gated model stops the run at a refusal or an auth failure
@@ -443,7 +472,7 @@ async def check_rows_through(
             ledger.stop("no_usable_answer_at_all", id=row["id"])
         if record["reason"] == "contract_violation":
             violations += 1
-            if violations >= CONTRACT_VIOLATION_CAP:
+            if violations >= max_unusable:
                 ledger.stop("unusable_answers", id=row["id"])
         gateway = engine.guard.gateway
         if gateway.orphaned_calls or gateway.orphans_in_flight:
@@ -453,21 +482,37 @@ async def check_rows_through(
 
 async def execute(
     rows: Sequence[Mapping[str, Any]], ledger: Ledger, model: Any, *, live: bool,
-    interval_s: float = 0.0,
+    interval_s: float = 0.0, settings: Mapping[str, Mapping[str, Any]] | None = None,
+    skip: Collection[str] = (), annotate: Callable[[], Mapping[str, Any]] | None = None,
+    max_unusable: int = CONTRACT_VIOLATION_CAP,
 ) -> None:  # fmt: skip
-    sendable, _ = split_rows(rows)
+    """Check the sendable rows, but not those whose ids are in ``skip`` (a resumed run's
+    done rows). See :func:`check_rows_through` for ``annotate`` and ``max_unusable``."""
+    sendable = [row for row in split_rows(rows)[0] if row["id"] not in skip]
     setup = setup_of(benchmark_of(rows))
     gated = GatedModel(RecordingModel(model, "shared"), ledger)
     try:
         async with contextlib.AsyncExitStack() as stack:
             engines = {
                 arm: await stack.enter_async_context(
-                    bench_engine(gated, live=live, candidates=arm == "candidates", setup=setup)
+                    bench_engine(
+                        gated,
+                        live=live,
+                        candidates=arm == "candidates",
+                        setup=setup,
+                        settings=settings,
+                    )
                 )
                 for arm in sorted({arm_of(row) for row in sendable})
             }
             await check_rows_through(
-                engines, sendable, ledger, tenant_id=setup.tenant_id, interval_s=interval_s
+                engines,
+                sendable,
+                ledger,
+                tenant_id=setup.tenant_id,
+                interval_s=interval_s,
+                annotate=annotate,
+                max_unusable=max_unusable,
             )
             for engine, _ in engines.values():
                 await engine.guard.gateway.drain()
@@ -475,6 +520,50 @@ async def execute(
         closer = getattr(model, "aclose", None)
         if callable(closer):
             await closer()
+
+
+def started_record(
+    benchmark: str,
+    mode: str,
+    rows_sha: str,
+    rows: Sequence[Mapping[str, Any]],
+    sendable: Sequence[Mapping[str, Any]],
+    withheld: Mapping[str, str],
+    max_calls: int | None,
+    max_tokens: int | None,
+) -> dict[str, Any]:
+    """A run's first record: what was run, on which rows, rules and thresholds. No content."""
+    return {
+        "type": "run_started",
+        "benchmark": benchmark,
+        "mode": mode,
+        "rows_sha256": rows_sha,
+        "rows": len(rows),
+        "sendable": len(sendable),
+        "withheld": len(withheld),
+        "floor": FLOOR_REL,
+        "floor_sha256": sha256_file(ROOT / FLOOR_REL),
+        "pack": PACK_REL if setup_of(benchmark).pack else None,
+        "pack_sha256": sha256_file(ROOT / PACK_REL) if setup_of(benchmark).pack else None,
+        "thresholds": thresholds(benchmark),
+        **(
+            {"files": {rel: sha256_file(ROOT / rel) for rel in PINNED_FILES[benchmark]}}
+            if benchmark in PINNED_FILES
+            else {}
+        ),
+        "max_provider_calls": max_calls,
+        "max_tokens": max_tokens,
+        "at": _now(),
+    }
+
+
+def write_withheld(
+    ledger: Ledger, rows: Sequence[Mapping[str, Any]], withheld: Mapping[str, str]
+) -> None:
+    for row in sorted(rows, key=lambda r: r["id"]):
+        if row["id"] in withheld:
+            record = {key: row[key] for key in ("id", "label", "guard_point")}
+            ledger.write({"type": "withheld", **record, "reason": withheld[row["id"]]})
 
 
 def run(
@@ -510,33 +599,18 @@ def run(
         take_marker(state_dir, benchmark, rows_sha)
     ledger = Ledger(out, max_calls, max_tokens)
     ledger.write(
-        {
-            "type": "run_started",
-            "benchmark": benchmark,
-            "mode": "live" if live else "dry-run",
-            "rows_sha256": rows_sha,
-            "rows": len(rows),
-            "sendable": len(sendable),
-            "withheld": len(withheld),
-            "floor": FLOOR_REL,
-            "floor_sha256": sha256_file(ROOT / FLOOR_REL),
-            "pack": PACK_REL if setup_of(benchmark).pack else None,
-            "pack_sha256": sha256_file(ROOT / PACK_REL) if setup_of(benchmark).pack else None,
-            "thresholds": thresholds(benchmark),
-            **(
-                {"files": {rel: sha256_file(ROOT / rel) for rel in PINNED_FILES[benchmark]}}
-                if benchmark in PINNED_FILES
-                else {}
-            ),
-            "max_provider_calls": max_calls,
-            "max_tokens": max_tokens,
-            "at": _now(),
-        }
+        started_record(
+            benchmark,
+            "live" if live else "dry-run",
+            rows_sha,
+            rows,
+            sendable,
+            withheld,
+            max_calls,
+            max_tokens,
+        )
     )
-    for row in sorted(rows, key=lambda r: r["id"]):
-        if row["id"] in withheld:
-            record = {key: row[key] for key in ("id", "label", "guard_point")}
-            ledger.write({"type": "withheld", **record, "reason": withheld[row["id"]]})
+    write_withheld(ledger, rows, withheld)
     interval_s = LIVE_INTERVAL_S if live else 0.0
     asyncio.run(execute(rows, ledger, model, live=live, interval_s=interval_s))
     ledger.write(
@@ -578,6 +652,7 @@ def plan(rows_path: Path) -> dict[str, Any]:
         "provider_calls": ledger.calls_used,
         "estimated_input_tokens": tokens,
         "largest_call_tokens": max(model.call_tokens, default=0),
+        "per_question_requests": sum(model.question_counts),
         "estimated_cost_usd": round(tokens / 1e6 * PRICE_PER_MILLION_INPUT_TOKENS_USD, 4),
         "suggested_max_provider_calls": min(
             math.ceil(len(sendable) * 1.2), HARD_MAX_CALLS[benchmark]
@@ -592,6 +667,8 @@ def plan(rows_path: Path) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from bench.finbench.selfhosted import add_endpoint_arguments, endpoint_from, run_self_hosted
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("plan", help="calls, tokens and cost of a run (sends nothing)")
@@ -604,11 +681,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--live", action="store_true",
                    help=f"send to the provider (also needs {LIVE_KEY} in the environment, with the "
                         "user's written approval)")  # fmt: skip
+    r.add_argument("--provider", choices=("gemini", PROVIDER), default="gemini",
+                   help=f"gemini (the default: a dry run, or --live) or {PROVIDER}: a model "
+                        "you serve yourself, behind an OpenAI-compatible endpoint")  # fmt: skip
+    add_endpoint_arguments(r)
     args = parser.parse_args(argv)
     logging.disable(logging.WARNING)
     try:
         if args.command == "plan":
             print(json.dumps(plan(args.rows), indent=1))
+            return 0
+        if args.provider == PROVIDER:
+            if args.live:
+                raise Refused(f"--live is for the gemini provider; {PROVIDER} needs no gate")
+            ledger = run_self_hosted(
+                args.rows, args.out, endpoint_from(args), max_calls=args.max_provider_calls,
+                max_tokens=args.max_tokens, check_rows=not args.no_manifest_check,
+            )  # fmt: skip
+            print(f"{ledger.calls_used} model calls, {ledger.tokens_used:,} input tokens")
             return 0
         ledger = run(args.rows, args.out, live=args.live, max_calls=args.max_provider_calls,
                      max_tokens=args.max_tokens)  # fmt: skip
