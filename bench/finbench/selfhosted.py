@@ -46,7 +46,7 @@ import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
@@ -185,6 +185,11 @@ class Resume:
     """The file ended with ``run_finished`` and nothing was dropped."""
 
 
+def ids_sha256(ids: Collection[str]) -> str:
+    """The identity of a selection of rows: a resumed run must select the same ones."""
+    return "sha256:" + hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+
+
 def superseded_path(out: Path) -> Path:
     return out.with_name(out.name + ".superseded")
 
@@ -247,11 +252,19 @@ def run_self_hosted(
     check_rows: bool = True,
     manifest_path: Path = base.MANIFEST,
     client: httpx.AsyncClient | None = None,
+    only: Collection[str] | None = None,
+    make_model: Callable[[CallLog, httpx.AsyncClient | None], Any] | None = None,
+    variant: Mapping[str, Any] | None = None,
 ) -> Ledger:
     """Check the rows with the model at ``endpoint``, appending to ``out`` (resuming it if it
     exists). Raises :class:`Refused` before anything is sent, or ``StopLive`` when a stop rule
     ends the run (the records so far are written; run it again to continue). ``client`` is the
-    adapter's HTTP client, for a test's stub transport."""
+    adapter's HTTP client, for a test's stub transport.
+
+    ``only`` runs just the rows with these ids (one side of a split); the manifest check still
+    covers the whole file. ``make_model`` builds the decision model in place of the plain
+    adapter (a layer over it, ``layer.py``), and ``variant`` is what then decides the answers:
+    plain data, recorded in ``run_started`` and matched by a resumed run."""
     check_endpoint(endpoint)
     rows, rows_sha = load_rows(rows_path)
     benchmark = base.benchmark_of(rows)
@@ -263,14 +276,35 @@ def run_self_hosted(
     if check_rows:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         base.check_manifest(benchmark, rows_sha, withheld, manifest)
+    identity = endpoint.identity()
+    described = endpoint.describe()
+    extra = {
+        "variant": dict(variant) if variant is not None else None,
+        "only_sha256": None if only is None else ids_sha256(only),
+    }
+    identity |= extra  # a plain run's records have neither, and read as None
+    if variant is not None or only is not None:
+        described |= extra
+    if only is not None:
+        wanted = frozenset(only)
+        if unknown := wanted - {row["id"] for row in rows}:
+            raise Refused(f"{len(unknown)} of the ids to run are not in the rows file")
+        rows = [row for row in rows if row["id"] in wanted]
+        sendable = [row for row in sendable if row["id"] in wanted]
+        withheld = {i: why for i, why in withheld.items() if i in wanted}
+        if not sendable:
+            raise Refused("none of the ids to run can be sent")
     resume: Resume | None = None
     if out.exists():
-        resume = resume_state(out, rows_sha, endpoint.identity())
+        resume = resume_state(out, rows_sha, identity)
         if resume.complete:
             raise Refused(f"{out} is a finished run of these rows: nothing to resume")
     out.parent.mkdir(parents=True, exist_ok=True)
     log = CallLog()
-    model = OpenAICompatDecisionModel(endpoint.adapter_config(), client=client, on_call=log)
+    if make_model is None:
+        model = OpenAICompatDecisionModel(endpoint.adapter_config(), client=client, on_call=log)
+    else:
+        model = make_model(log, client)
     ledger = Ledger(out, max_calls, max_tokens)
     if resume is None:
         ledger.write(
@@ -279,7 +313,7 @@ def run_self_hosted(
                     benchmark, MODE, rows_sha, rows, sendable, withheld, max_calls, max_tokens
                 ),
                 "provider": PROVIDER,
-                "endpoint": endpoint.describe(),
+                "endpoint": described,
             }
         )
         base.write_withheld(ledger, rows, withheld)
