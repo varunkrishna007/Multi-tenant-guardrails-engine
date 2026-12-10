@@ -52,6 +52,7 @@ a twin that does not. Committed here: they are ours and hold no benchmark text.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import sys
@@ -263,19 +264,14 @@ VARIANTS: dict[str, LayerConfig] = {
 
 
 def variant_config(
-    name: str, calibration: Mapping[str, Sequence[float]] | None = None
+    name: str, calibration: Mapping[str, Sequence[float]] | None = None, prime: bool = False
 ) -> LayerConfig:
+    """A variant, with a calibration fit and with or without priming the server's prefix cache
+    (which changes the cost of a check, not its answers)."""
     if name not in VARIANTS:
         raise Refused(f"unknown variant {name!r}: one of {', '.join(sorted(VARIANTS))}")
-    base = VARIANTS[name]
-    if not calibration:
-        return base
-    pairs = {key: (float(a), float(b)) for key, (a, b) in calibration.items()}
-    return LayerConfig(
-        system=base.system, system_prompt=base.system_prompt, layout=base.layout,
-        frames=base.frames, neutralize=base.neutralize, exemplars=base.exemplars,
-        calibration=pairs, raw_template=base.raw_template,
-    )  # fmt: skip
+    pairs = {key: (float(a), float(b)) for key, (a, b) in (calibration or {}).items()}
+    return dataclasses.replace(VARIANTS[name], calibration=pairs, prime=prime)
 
 
 # ---------------------------------------------------------------------------- the probes
@@ -521,7 +517,7 @@ def run_layer(args: argparse.Namespace) -> int:
     calibration = None
     if args.calibration:
         calibration = json.loads(args.calibration.read_text(encoding="utf-8"))["pairs"]
-    config = variant_config(args.variant, calibration)
+    config = variant_config(args.variant, calibration, prime=args.prime)
     only = None
     if args.side:
         split = load_split(args.split_file)
@@ -562,6 +558,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--side", choices=SIDES, help="only this side's rows (default: all)")
     r.add_argument("--split-file", type=Path, default=Path(__file__).with_name("layer_split.json"))
     r.add_argument("--calibration", type=Path, help="a fit written by layer_report fit")
+    r.add_argument("--prime", action="store_true",
+                   help="send a check's first request alone, so the rest find the input in the "
+                        "server's prefix cache")  # fmt: skip
     add_endpoint_arguments(r)
     args = parser.parse_args(argv)
     try:

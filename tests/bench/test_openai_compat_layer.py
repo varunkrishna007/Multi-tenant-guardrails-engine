@@ -270,7 +270,7 @@ def test_the_inverse_frame_is_flipped_back_and_frames_are_averaged_in_log_odds()
     record = call.as_dict()
     assert record["requests"] == 2 and record["frames"] == {"direct": 0.9, "inverse": 0.1}
     assert record["prompt_tokens"] == 200 and record["cached_tokens"] == 160
-    assert combine({"a": 0.9, "b": 0.5}) == pytest.approx(sigmoid((logit(0.9) + 0)/ 2))
+    assert combine({"a": 0.9, "b": 0.5}) == pytest.approx(sigmoid((logit(0.9) + 0) / 2))
     assert combine({"a": 0.123}) == 0.123
 
 
@@ -345,3 +345,30 @@ def test_identity_names_the_parts_and_holds_no_prompt_text():
     assert a["prompt_sha256"] != b["prompt_sha256"]
     assert "classification" not in json.dumps(a)
     assert json.loads(json.dumps(a)) == a
+
+
+def test_priming_sends_the_first_request_alone_and_changes_no_answer():
+    def run(prime):
+        in_flight = 0
+        seen_at_entry = []
+
+        async def handler(request):
+            nonlocal in_flight
+            in_flight += 1
+            seen_at_entry.append(in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return httpx.Response(200, json=completion_body(0.8))
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        layer = LayerConfig(frames=("direct", "inverse"), prime=prime)
+        model = LayeredDecisionModel(ENDPOINT, layer, client=client, tag_source=lambda: TAG)
+        questions = {"r1": question("Is it A?"), "r2": question("Is it B?")}
+        result = asyncio.run(model.decide("CONTENT", questions))
+        return seen_at_entry, {k: a.noul for k, a in result.answers.items()}
+
+    together, answers = run(prime=False)
+    primed, primed_answers = run(prime=True)
+    assert together == [1, 2, 3, 4] and primed == [1, 1, 2, 3]
+    assert answers == primed_answers and set(answers) == {"r1", "r2"}
+    assert LayerConfig(prime=True).identity()["prime"] is True

@@ -41,6 +41,12 @@ The parts
   averaged. A question without descriptions has only the direct frame.
 * **Examples** (``exemplars``): a few short made-up items with their answers, per rule, shown
   with the question after the material (so the input stays shared).
+* **Priming the prefix cache** (``prime``). The plain adapter sends a call's questions at
+  once, so the server prefills the same input once per question: its prefix cache can only help
+  a request that starts after another has finished. With ``prime`` the first request goes
+  alone and the rest follow when it returns, so they find the input in the cache and only their
+  own question is computed. Two round trips instead of one, each of the second much shorter. It
+  changes no answer.
 * **Calibration** (``calibration``): per rule, ``p = sigmoid(a * logit(p_raw) + b)`` (Platt
   scaling), with ``"*"`` as the fallback for a rule that has no fit of its own. The pairs are
   fitted outside, on a calibration split only. With none, ``p = p_raw``.
@@ -151,6 +157,7 @@ class LayerConfig:
     layout: str = "tagged"
     frames: tuple[str, ...] = ("direct",)
     neutralize: bool = True
+    prime: bool = False
     exemplars: Mapping[str, tuple[Exemplar, ...]] = field(default_factory=dict)
     """Per rule key."""
     calibration: Mapping[str, tuple[float, float]] = field(default_factory=dict)
@@ -193,6 +200,7 @@ class LayerConfig:
             "layout": self.layout,
             "frames": list(self.frames),
             "neutralize": self.neutralize,
+            "prime": self.prime,
             "exemplar_rules": sorted(self.exemplars),
             "calibration": {k: [round(a, 6), round(b, 6)] for k, (a, b) in sorted(
                 self.calibration.items())},
@@ -546,10 +554,31 @@ class LayeredDecisionModel:
         started = time.perf_counter()
         outcome = "cancelled"  # stays so if cancellation propagates (the gateway's deadline)
         calls: list[LayerQuestionCall] = []
+        jobs = [
+            (key, q, frame)
+            for key, q in questions.items()
+            if isinstance(q, NoulQuestion)
+            for frame in frames_for(q, self._layer.frames)
+        ]
         try:
-            results = await asyncio.gather(
-                *(self._ask(input, key, q, tag) for key, q in questions.items())
+            replies: list[_Reply] = []
+            rest = jobs
+            if self._layer.prime and len(jobs) > 1:
+                # Alone, so that the others find the shared prefix in the server's cache.
+                replies.append(await self._send(input, *jobs[0], tag))
+                rest = jobs[1:]
+            replies += await asyncio.gather(
+                *(self._send(input, key, q, frame, tag) for key, q, frame in rest)
             )
+            by_key: dict[str, list[_Reply]] = {}
+            for (key, _, _), reply in zip(jobs, replies, strict=True):
+                by_key.setdefault(key, []).append(reply)
+            results = [
+                summarise(key, by_key[key], self._layer.calibration)
+                if key in by_key
+                else (LayerQuestionCall(key, problem="unsupported_question_type"), None)
+                for key in questions
+            ]
             calls = [call for call, _ in results]
             failures = [kind for _, kind in results if kind is not None]
             if failures:
@@ -580,18 +609,6 @@ class LayeredDecisionModel:
                 "total_output_tokens": sum(c.completion_tokens or 0 for c in calls),
             }
         return parse_response(body, questions)
-
-    async def _ask(
-        self, input: str, key: str, question: Question, tag: str
-    ) -> tuple[LayerQuestionCall, FailureKind | None]:
-        """One question, over its frames. Never raises for a request or response problem."""
-        if not isinstance(question, NoulQuestion):
-            return LayerQuestionCall(key, problem="unsupported_question_type"), None
-        frames = frames_for(question, self._layer.frames)
-        replies = await asyncio.gather(
-            *(self._send(input, key, question, frame, tag) for frame in frames)
-        )
-        return summarise(key, replies, self._layer.calibration)
 
     async def _send(
         self, input: str, key: str, question: NoulQuestion, frame: str, tag: str
