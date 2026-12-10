@@ -1,0 +1,18 @@
+tune tagged 260.1
+tune-baseline-probes  56.9
+cost baseline baseline prime=0 lite=0 22.5
+cost tagged tagged prime=0 lite=0 24.7
+cost tagged tagged-prime prime=1 lite=0 28.5
+tune sys-append prime=0 lite=1 204.9
+tune sys-none prime=0 lite=1 153.7
+tune sys-replace prime=0 lite=1 166.3
+tune sandwich prime=0 lite=1 330.1
+tune ens2 prime=0 lite=1 264.8
+tune fewshot prime=0 lite=1 171.4
+tune append-tagged prime=0 lite=1 216.9
+tune append-ens2 prime=0 lite=1 338.8
+tune append-tagged-v2 prime=0 lite=1 225.7
+tune-forged append-tagged prime=0 lite=0 132.8
+cost append-tagged append-tagged prime=0 lite=0 29.5
+heldout append-tagged /workspace/layer-work/runs/calibration-append-tagged.json prime=0 lite=0 199.8
+heldout-probes append-tagged /workspace/layer-work/runs/calibration-append-tagged.json prime=0 lite=0 199.2

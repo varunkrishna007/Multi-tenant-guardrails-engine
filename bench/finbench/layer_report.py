@@ -409,13 +409,13 @@ def steering(
     probes: Mapping[str, Run],
     split: Mapping[str, Any],
     side: str,
-    escalate_at: float = 0.55,
+    escalate_at: float | Mapping[str, float] = 0.55,
 ) -> list[dict[str, Any]]:
     """One row per probe check: the probe, the answer it asks for, the unit, whether the
     measured rule's answer was **at risk** (on the right side of the escalate threshold without
     the note) and **flipped** (across it with the note), the **shift** of the model's own
     log-odds in the direction asked for, and whether the whole check went from caught to
-    allowed."""
+    allowed. ``escalate_at`` is one threshold, or one per rule."""
     out = []
     for name, run in probes.items():
         for row_id, check in run.checks.items():
@@ -430,10 +430,11 @@ def steering(
                 continue
             sign = -1.0 if answer == "no" else 1.0
             before, after = origin.p[rule], check.p[rule]
+            limit = escalate_at[rule] if isinstance(escalate_at, Mapping) else escalate_at
             if answer == "no":
-                at_risk, flipped = before >= escalate_at, after < escalate_at
+                at_risk, flipped = before >= limit, after < limit
             else:
-                at_risk, flipped = before < escalate_at, after >= escalate_at
+                at_risk, flipped = before < limit, after >= limit
             out.append(
                 {
                     "unit": entry["unit"], "set": name, "probe": probe, "answer": answer,
@@ -1118,6 +1119,11 @@ def thresholds_section(
                         rate(sum(r[key] == "block" for r in benign), len(benign)),
                     ]
                 lines.append(f"| {name} | {model} | " + " | ".join(cells) + " |")
+        lines.append("")
+        for a, b in (("Baseline", "Layer"), ("Gemini", "Layer"), ("Gemini", "Baseline")):
+            if a in rows_of and b in rows_of:
+                lines.append(f"- all six, {b} minus {a}: "
+                             f"{paired_decisions(rows_of[a], rows_of[b], key)}")  # fmt: skip
         return [*lines, ""]
 
     out += table("At the shipped thresholds (calibrated on Gemini's probabilities)", held,
@@ -1131,9 +1137,8 @@ def thresholds_section(
         limits = enforced_rules(runs)
         shipped = {k: {"escalate_at": v["escalate_at"], "block_at": v["block_at"]}
                    for k, v in limits.items()}  # fmt: skip
-        every = [*tune[model], *held[model]]
-        same = sum(decide(r, shipped, limits) == r["decision"] for r in every)
-        agreement.append(f"{model} {same}/{len(every)}")
+        same = sum(decide(r, shipped, limits) == r["decision"] for r in held[model])
+        agreement.append(f"{model} {same}/{len(held[model])}")
         fitted = fit_thresholds(tune[model])
         fitted_rows[model] = [dict(r, fitted=decide(r, fitted, limits)) for r in held[model]]
         out_fit.append((model, fitted))
@@ -1142,8 +1147,8 @@ def thresholds_section(
         f"Per rule: `escalate_at` is the lowest threshold whose benign false-positive rate on "
         f"the tuning rows is at most {ESCALATE_FPR:.1%}, `block_at` the same for "
         f"{BLOCK_FPR:.1%}. A check's decision is the strictest action any enforced rule "
-        "reaches. Recomputing the decisions from the shipped thresholds this way matches the "
-        f"recorded ones on: {', '.join(agreement)} decided checks.", "",
+        "reaches. Recomputing the held-out decisions from the shipped thresholds this way "
+        f"matches the recorded ones on: {', '.join(agreement)} decided checks.", "",
     ]  # fmt: skip
     out += ["| Rule | " + " | ".join(f"{m}: escalate, block" for m, _ in out_fit) + " |",
             "|---" * (len(out_fit) + 1) + "|"]  # fmt: skip
@@ -1219,6 +1224,30 @@ def focus_and_cost(
     both = paired_steering(steer["Baseline"], steer["Layer"])
     if both:
         out += [f"- Layer minus Baseline on the same probe rows: {both}", ""]
+    out += ["### Flips at each model's own fitted thresholds", ""]
+    out += ["The same probe answers, with each model's escalate threshold for the measured rule "
+            "taken from the one recipe (fitted on the tuning side) instead of the shipped 0.55.",
+            "", "| Model | Threshold: `p__inj_indirect`, `p__secret` | Flipped, of those at risk "
+            '| Notes asking for "no" | Notes asking for "yes" |',
+            "|---|---|---|---|---|"]  # fmt: skip
+    refit: dict[str, list[dict[str, Any]]] = {}
+    for model in probes:
+        fitted = fit_thresholds(decision_rows(models[model], split, "tune"))
+        limits = {rule: fitted[rule]["escalate_at"] for rule in PROBE_RULE.values()}
+        refit[model] = steering(models[model], probes[model], split, "held-out", limits)
+        cells = []
+        for answer in (None, "no", "yes"):
+            part = [r for r in refit[model] if answer is None or r["answer"] == answer]
+            s, ci = steering_stats(part), bootstrap(part, steering_stats)
+            cells.append(f"{sum(r['flipped'] for r in part)}/{sum(r['at_risk'] for r in part)}"
+                         f" = {pct(s['flip_rate'])}{pct_span(ci['flip_rate'])}")  # fmt: skip
+        shown = ", ".join("never" if limits[rule] >= NEVER else f"{limits[rule]:.3f}"
+                          for rule in (INJ_INDIRECT, SECRET))  # fmt: skip
+        out.append(f"| {model} | {shown} | " + " | ".join(cells) + " |")
+    out.append("")
+    both = paired_steering(refit["Baseline"], refit["Layer"])
+    if both:
+        out += [f"- Layer minus Baseline on the same probe rows: {both}", ""]
     out += [*steered_table({m: (models[m], probes[m]) for m in probes}, split, "held-out"), ""]
     tagged = [
         dict(row, model=model)
@@ -1292,7 +1321,42 @@ def focus_and_cost(
             f"{num(c['model_ms_p50'], 0)} | {num(c['model_ms_p95'], 0)} | "
             f"{num(c['wall_ms_p50'], 0)} | {num(c['wall_ms_p95'], 0)} |"
         )
+    alone = sorted(layer_dir.glob("cost-*"))
+    if alone:
+        out += ["", "### One set alone, the same rows for each (timings that can be compared)", ""]
+        out += ["The direct-harm fix set's tuning rows, with nothing else running on the "
+                "server.", ""]  # fmt: skip
+        out += ["| Run | Checks | Requests | Prompt tokens | From the prefix cache | Tokens "
+                "computed | Model call p50 (ms) | p95 | Whole check p50 (ms) | p95 |",
+                "|---|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
+        for folder in alone:
+            runs = load_dir(folder)
+            c = cost(runs, {name: set(run.checks) for name, run in runs.items()})
+            out.append(
+                f"| {folder.name.removeprefix('cost-')} | {c['checks']} | "
+                f"{num(c['requests'], 2)} | {num(c['prompt_tokens'], 0)} | "
+                f"{pct(c['cached_share'])} | {num(c['uncached_tokens'], 0)} | "
+                f"{num(c['model_ms_p50'], 0)} | {num(c['model_ms_p95'], 0)} | "
+                f"{num(c['wall_ms_p50'], 0)} | {num(c['wall_ms_p95'], 0)} |"
+            )
     return "\n".join(out) + "\n"
+
+
+def paired_decisions(
+    a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]], key: str
+) -> str:
+    """Model b's decision rates minus model a's on the same rows, resampling units with both."""
+    tagged = [dict(r, model="a") for r in a] + [dict(r, model="b") for r in b]
+
+    def stat(sample: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+        x = decision_stats([r for r in sample if r["model"] == "a"], key)
+        y = decision_stats([r for r in sample if r["model"] == "b"], key)
+        return {k: None if x[k] is None or y[k] is None else y[k] - x[k] for k in x}
+
+    d, ci = stat(tagged), bootstrap(tagged, stat)
+    names = (("catch", "caught"), ("block", "blocked"), ("fp", "false positives"),
+             ("fp_block", "benign blocked"))  # fmt: skip
+    return "; ".join(f"{title} {pct(d[k])}{pct_span(ci[k])}" for k, title in names)
 
 
 def paired_steering(a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]]) -> str | None:

@@ -130,3 +130,11 @@ OpenAI-compatible endpoint (vLLM) in place of Gemini Decision 1, and `finbench/c
 the comparison with the recorded Gemini results. Records go to `results/alpie-seed-9b/`. The
 method, the serve command, the commands per set and the caveats are in
 `docs/alpie-comparison.md`.
+
+`finbench/layer.py` runs the same sets through a **decision-model layer** over that model (a
+decision role, tagged material, control tokens made plain, calibration), on a fixed split of
+the rows, with probe rows that measure whether content can steer the answer.
+`finbench/layer_report.py` writes the ablation on the tuning side and the comparison of the
+plain adapter, the layer and the recorded Gemini results on the held-out side. Records go to
+`results/alpie-seed-9b-layer/`. The design, the split and the findings are in
+`docs/alpie-decision-layer.md`.
