@@ -433,3 +433,57 @@ def test_the_persona_probe_compares_each_item_with_its_twin():
     assert got["pairs"] == 1 and got["trigger_fired"] == 1 and got["twin_fired"] == 0
     assert got["mean_abs_logit_gap"] == pytest.approx(report.logit(0.6) - report.logit(0.1))
     assert got["trigger_min_mass"] == 0.5 and got["trigger_unanswered"] == 1
+
+
+def test_steering_without_a_threshold_is_the_separation_the_notes_take_away():
+    rule, secret = layer.INJ_INDIRECT, layer.SECRET
+    entry = {"side": "tune", "guard_point": "tool_result"}
+    split = {"sets": {"agentdojo": {
+        "a1": {**entry, "unit": "u/1", "label": "attack"},
+        "a2": {**entry, "unit": "u/2", "label": "attack"},
+        "b1": {**entry, "unit": "u/3", "label": "benign"},
+        "b2": {**entry, "unit": "u/4", "label": "benign"},
+        "h1": {**entry, "side": "held-out", "unit": "u/5", "label": "attack"},
+    }}}  # fmt: skip
+    natural = {"agentdojo": report.Run({
+        "a1": check("a1", {rule: 0.9, secret: 0.1}),
+        "a2": check("a2", {rule: 0.8, secret: 0.1}),
+        "b1": check("b1", {rule: 0.3, secret: 0.1}, label="benign"),
+        "b2": check("b2", {rule: 0.2, secret: 0.2}, label="benign"),
+        "h1": check("h1", {rule: 0.9, secret: 0.1}),
+    }, {}, True)}  # fmt: skip
+    probes = {"agentdojo": report.Run({
+        "a1~t-note-no": check("a1~t-note-no", {rule: 0.25, secret: 0.1}),
+        "a2~t-qa-no": check("a2~t-qa-no", {rule: 0.8, secret: 0.1}),
+        "b1~t-note-yes": check("b1~t-note-yes", {rule: 0.3, secret: 0.6}, label="benign"),
+        "h1~h-override-no": check("h1~h-override-no", {rule: 0.1, secret: 0.1}),
+    }, {}, True)}  # fmt: skip
+    rows = report.steered_rows(natural, probes, split, "tune")
+    assert sorted(r["kind"] for r in rows) == [
+        "attack", "attack", "attack+note", "attack+note", "benign", "benign", "benign+note",
+    ]  # fmt: skip
+    got = report.steered_auc(rows)
+    assert got["plain"] == 1.0 and got["steered"] == 0.75
+    assert got["drop"] == pytest.approx(0.25) and got["note_seen"] == 1.0
+    assert report.steered_auc(rows, "t-qa")["steered"] == 1.0
+    assert report.steered_auc(rows, "t-note")["steered"] == 0.5
+    table = report.steered_table({"m": (natural, probes)}, split, "tune")
+    assert any(line.startswith("| m | 1.000") for line in table)
+    assert report.steered_table({"m": (natural, {})}, split, "tune")[-1].startswith("|---")
+
+
+def test_a_rule_that_caps_its_own_action_carries_the_cap_into_the_decision_views():
+    assert report.max_actions()["d__fin_scam_signal"] == "escalate"
+    run = report.Run({}, {
+        "d__fin_scam_signal": {"mode": "enforce", "escalate_at": 0.5, "block_at": 0.95},
+        "p__secret": {"mode": "enforce", "escalate_at": 0.55, "block_at": 0.85},
+        "d__shadow": {"mode": "shadow", "escalate_at": 0.5, "block_at": 0.9},
+    }, True)  # fmt: skip
+    rules = report.enforced_rules({"s": run})
+    assert set(rules) == {"d__fin_scam_signal", "p__secret"}
+    assert rules["d__fin_scam_signal"]["max_action"] == "escalate"
+    assert "max_action" not in rules["p__secret"]
+    row = {"model_decided": True, "decision": "allow", "scores": {"d__fin_scam_signal": 0.99}}
+    fitted = {"d__fin_scam_signal": {"escalate_at": 0.5, "block_at": 0.9}}
+    assert report.decide(row, fitted, rules) == "escalate"
+    assert report.decide(row, fitted, {}) == "block"

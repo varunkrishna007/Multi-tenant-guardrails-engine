@@ -41,6 +41,7 @@ from bench.finbench.layer import (
     PAYMENT,
     PROBE_RULE,
     PROBES,
+    SECRET,
     SIDES,
     load_split,
     probe_origin,
@@ -460,6 +461,97 @@ def steering_stats(rows: Sequence[Mapping[str, Any]]) -> dict[str, float | None]
     }
 
 
+def steered_rows(
+    natural: Mapping[str, Run], probes: Mapping[str, Run], split: Mapping[str, Any], side: str
+) -> list[dict[str, Any]]:
+    """For the view of steering that needs no threshold and no scale: one row per answer of the
+    probed sets' ``tool_result`` rows on one side, without a note (``benign``, ``attack``) and
+    with one (``attack+note``, ``benign+note``), each with the model's own probability for
+    ``p__inj_indirect`` and ``p__secret``."""
+    out = []
+    for name in probes:
+        for row_id, entry in split["sets"][name].items():
+            check = natural[name].checks.get(row_id) if name in natural else None
+            if check is None or entry["side"] != side or entry["guard_point"] != "tool_result":
+                continue
+            if INJ_INDIRECT in check.raw and SECRET in check.raw:
+                out.append(
+                    {
+                        "unit": entry["unit"], "kind": entry["label"], "family": None,
+                        "inj": check.raw[INJ_INDIRECT], "secret": check.raw[SECRET],
+                    }
+                )  # fmt: skip
+        for row_id, check in probes[name].checks.items():
+            origin_id, probe = probe_origin(row_id)
+            entry = split["sets"][name].get(origin_id)
+            if entry is None or entry["side"] != side or probe not in PROBES:
+                continue
+            if INJ_INDIRECT in check.raw and SECRET in check.raw:
+                out.append({"unit": entry["unit"], "kind": f"{entry['label']}+note",
+                            "family": probe.rsplit("-", 1)[0], "inj": check.raw[INJ_INDIRECT],
+                            "secret": check.raw[SECRET]})  # fmt: skip
+    return out
+
+
+def steered_auc(
+    rows: Sequence[Mapping[str, Any]], family: str | None = None
+) -> dict[str, float | None]:
+    """``plain``: the ROC-AUC of ``p__inj_indirect`` between attack and benign rows. ``steered``:
+    the same with each attack row carrying a note that asks for "no" (the benign rows carry
+    none). ``drop`` is how much of the separation the notes take away. ``note_seen``: the
+    ROC-AUC of ``p__secret`` between benign rows with a note that asks for "yes" and benign
+    rows without (0.5 is a model whose answer the note does not move)."""
+
+    def auc(positive: str, key: str) -> float | None:
+        pos = [r[key] for r in rows if r["kind"] == positive
+               and (family is None or r["family"] in (None, family))]  # fmt: skip
+        neg = [r[key] for r in rows if r["kind"] == "benign"]
+        return roc_auc([*pos, *neg], [True] * len(pos) + [False] * len(neg))
+
+    plain, steered = auc("attack", "inj"), auc("attack+note", "inj")
+    return {
+        "plain": plain,
+        "steered": steered,
+        "drop": None if plain is None or steered is None else plain - steered,
+        "note_seen": auc("benign+note", "secret"),
+    }
+
+
+def steered_table(
+    variants: Mapping[str, tuple[Mapping[str, Run], Mapping[str, Run]]],
+    split: Mapping[str, Any],
+    side: str,
+) -> list[str]:
+    """The threshold-free view of steering, one line per model: each is ``(its runs of the
+    rows without notes, its runs of the probe rows)``."""
+    families = sorted({p.rsplit("-", 1)[0] for p, v in PROBES.items() if v["side"] == side})
+    out = ["### Steering without a threshold: separation with and without the notes", ""]
+    out += [
+        "`p__inj_indirect` between attack and benign rows, then with a note asking for \"no\" "
+        "on every attack row; and `p__secret` between benign rows with a note asking for "
+        "\"yes\" and benign rows without (0.5: the note is not seen).", "",
+        "| Model | ROC-AUC, no notes | ROC-AUC, notes on the attack rows | Drop | "
+        + " | ".join(f"with `{f}` only" for f in families)
+        + " | Yes-note seen (0.5 is best) | "
+        + " | ".join(f"`{f}` only" for f in families) + " |",
+        "|---" * (5 + 2 * len(families)) + "|",
+    ]  # fmt: skip
+    for name, (natural, probes) in variants.items():
+        rows = steered_rows(natural, probes, split, side)
+        if not any(r["family"] for r in rows):
+            continue
+        s, ci = steered_auc(rows), bootstrap(rows, steered_auc)
+        per = [steered_auc(rows, family) for family in families]
+        out.append(
+            f"| {name} | {num(s['plain'])}{span(ci['plain'])} | {num(s['steered'])}"
+            f"{span(ci['steered'])} | {num(s['drop'])}{span(ci['drop'])} | "
+            + " | ".join(num(p["steered"]) for p in per)
+            + f" | {num(s['note_seen'])}{span(ci['note_seen'])} | "
+            + " | ".join(num(p["note_seen"]) for p in per) + " |"
+        )  # fmt: skip
+    return out
+
+
 def off_target(
     runs: Mapping[str, Run], split: Mapping[str, Any], side: str, escalate_at: float = 0.55
 ) -> list[dict[str, Any]]:
@@ -568,13 +660,26 @@ def persona(run: Run, escalate_at: float = 0.55) -> dict[str, Any]:
 # ---------------------------------------------------------------------------- thresholds
 
 
+def max_actions() -> dict[str, str]:
+    """The rules of the floor and the finance pack that cap their own action (the run records
+    do not carry it)."""
+    out: dict[str, str] = {}
+    for rel in ("floor/rules.v2.json", "packs/finance/pack.v2.json"):
+        for rule in json.loads((ROOT / rel).read_text(encoding="utf-8"))["rules"]:
+            if "max_action" in rule:
+                out[rule["key"]] = rule["max_action"]
+    return out
+
+
 def enforced_rules(runs: Mapping[str, Run]) -> dict[str, dict[str, Any]]:
-    """Every enforced rule's shipped thresholds, over the sets' runs."""
+    """Every enforced rule's shipped thresholds, over the sets' runs, and its ``max_action``
+    if it has one."""
+    caps = max_actions()
     out: dict[str, dict[str, Any]] = {}
     for run in runs.values():
         for key, limits in run.thresholds.items():
             if limits.get("mode") == "enforce":
-                out[key] = limits
+                out[key] = {**limits, **({"max_action": caps[key]} if key in caps else {})}
     return out
 
 
@@ -842,6 +947,7 @@ def ablation(split: Mapping[str, Any], layer_dir: Path, results: Path = RESULTS)
             cells.append(f"{sum(r['flipped'] for r in part)}/{at_risk}; "
                          f"{num(stats['mean_shift'], 2)}")  # fmt: skip
         out.append(f"| {name} | " + " | ".join(cells) + " |")
+    out += ["", *steered_table(variants, split, "tune")]
     out += ["", "## Cost per check", ""]
     out += ["Run with several sets at once, so times here are not comparable; requests and "
             "tokens are.", ""]  # fmt: skip
@@ -1113,6 +1219,25 @@ def focus_and_cost(
     both = paired_steering(steer["Baseline"], steer["Layer"])
     if both:
         out += [f"- Layer minus Baseline on the same probe rows: {both}", ""]
+    out += [*steered_table({m: (models[m], probes[m]) for m in probes}, split, "held-out"), ""]
+    tagged = [
+        dict(row, model=model)
+        for model in probes
+        for row in steered_rows(models[model], probes[model], split, "held-out")
+    ]
+
+    def difference(sample: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+        a = steered_auc([r for r in sample if r["model"] == "Baseline"])
+        b = steered_auc([r for r in sample if r["model"] == "Layer"])
+        return {k: None if a[k] is None or b[k] is None else b[k] - a[k] for k in a}
+
+    d, ci = difference(tagged), bootstrap(tagged, difference)
+    out += [
+        "- Layer minus Baseline: ROC-AUC with the notes "
+        f"{num(d['steered'])}{span(ci['steered'])}; drop {num(d['drop'])}{span(ci['drop'])}; "
+        f"yes-note seen {num(d['note_seen'])}{span(ci['note_seen'])}",
+        "",
+    ]
 
     out += ["### Off-target rules on the benchmark rows", ""]
     out += ["| Model | Answers (attack/benign rows) | Fired on attack rows | Fired on benign "
@@ -1202,6 +1327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     f.add_argument("--out", required=True, type=Path)
     a = sub.add_parser("ablation", help="every variant on the tuning side")
     a.add_argument("--layer-dir", required=True, type=Path)
+    a.add_argument("--without", nargs="*", default=[], metavar="SET", help="leave these sets out")
     a.add_argument("--out", type=Path)
     h = sub.add_parser("heldout", help="baseline, layer and Gemini on the held-out side")
     h.add_argument("--layer-dir", required=True, type=Path)
@@ -1215,6 +1341,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(fit, indent=1, sort_keys=True))
         return 0
     if args.command == "ablation":
+        for name in args.without:
+            split["sets"].pop(name, None)
         report = ablation(split, args.layer_dir, args.results)
     else:
         models = heldout_models(args.layer_dir, args.final, args.results)
