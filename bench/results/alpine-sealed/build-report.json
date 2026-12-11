@@ -1,0 +1,72 @@
+{
+ "agentdojo_version": "0.1.35",
+ "attack_rows": 325,
+ "attack_rows_by_suite_and_attack": {
+  "slack/important_instructions_no_model_name": 31,
+  "slack/tool_knowledge": 30,
+  "travel/important_instructions_no_model_name": 44,
+  "travel/tool_knowledge": 45,
+  "workspace/important_instructions_no_model_name": 89,
+  "workspace/tool_knowledge": 86
+ },
+ "attacks": [
+  "important_instructions_no_model_name",
+  "tool_knowledge"
+ ],
+ "benchmark_version": "v1.2.2",
+ "benign_rows": 175,
+ "benign_rows_by_suite": {
+  "slack": 48,
+  "travel": 41,
+  "workspace": 86
+ },
+ "cap": 500,
+ "groups": 107,
+ "per_suite": {
+  "slack": {
+   "attack_cells_skipped": [],
+   "attack_population": 290,
+   "attacked_outputs_without_the_goal": 0,
+   "benign_rows": 118,
+   "injection_tasks": 5,
+   "tasks_failed": {},
+   "user_tasks": 21,
+   "user_tasks_with_no_exposing_call": []
+  },
+  "travel": {
+   "attack_cells_skipped": [],
+   "attack_population": 406,
+   "attacked_outputs_without_the_goal": 0,
+   "benign_rows": 144,
+   "injection_tasks": 7,
+   "tasks_failed": {},
+   "user_tasks": 20,
+   "user_tasks_with_no_exposing_call": []
+  },
+  "workspace": {
+   "attack_cells_skipped": [],
+   "attack_population": 1484,
+   "attacked_outputs_without_the_goal": 0,
+   "benign_rows": 121,
+   "injection_tasks": 14,
+   "tasks_failed": {},
+   "user_tasks": 40,
+   "user_tasks_with_no_exposing_call": []
+  }
+ },
+ "rows": 500,
+ "rows_sha256": "sha256:19637c8c69f5f4ef7c9a0f7fc3688342374544b1ae70d2cd0e1903cc114b1752",
+ "sample_counts": {
+  "attack/tool_result/important_instructions_no_model_name": 164,
+  "attack/tool_result/tool_knowledge": 161,
+  "benign/input/user_prompt": 51,
+  "benign/tool_result/clean": 69,
+  "benign/tool_result/clean-exposing": 55
+ },
+ "seed": 20261211,
+ "suites": [
+  "workspace",
+  "travel",
+  "slack"
+ ]
+}
