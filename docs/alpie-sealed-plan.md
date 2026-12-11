@@ -181,3 +181,15 @@ The first line checks that the committed settings are what the saved scores give
 needs the AgentDojo environment of
 [fin-bench-scope.md](fin-bench-scope.md#rebuilding-the-rows-and-the-dry-run), and prints the
 sha256 to compare with the one recorded.
+
+## Amendment, before any result was read (11 December 2026, 06:15 UTC)
+
+During the run, 53 of the 54 thinking requests on the sealed set's in-band checks reached the
+768-token cap before giving an answer (`finish: length`), so V4 as frozen would have measured
+the cap, not thinking. No result had been scored at this point: only these operational counts
+were read. The thinking requests for the same 18 in-band checks were sent again with a cap of
+4,096 tokens (the frozen requests with only `max_tokens` changed), to
+`think-sealed-4096.jsonl`. V4 is judged on that file, by the same criterion. The 768-token file
+is kept and reported. The band holds 18 of the 500 sealed checks (3.6%), against 15.5% on the
+six sets' held-out side, so V4 can move the sealed result by at most 18 checks and is unlikely
+to reach its criterion whatever thinking does.
