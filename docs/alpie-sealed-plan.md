@@ -193,3 +193,24 @@ were read. The thinking requests for the same 18 in-band checks were sent again 
 is kept and reported. The band holds 18 of the 500 sealed checks (3.6%), against 15.5% on the
 six sets' held-out side, so V4 can move the sealed result by at most 18 checks and is unlikely
 to reach its criterion whatever thinking does.
+
+## Result (scored once, 11 December 2026)
+
+Full tables: [sealed-report.md](../bench/results/alpine-sealed/sealed-report.md) (V4 judged on the
+4,096-token thinking run) and
+[sealed-report-think768.md](../bench/results/alpine-sealed/sealed-report-think768.md) (the
+768-token run, kept).
+
+| Variant | Verdict | Facts |
+|---|---|---|
+| V1 own thresholds | fail | false positives −4.0 points (−9.5 to 1.1), catch −0.9 |
+| V2 raw-score tail | pass | catch at the 1% point +23.4 points (16.3 to 31.0), no false positives |
+| V3 monotone combiner | fail | catch −2.2 points (−4.4 to −0.4), false positives 9.7% |
+| V4 thinking on the band | fail | 18 checks in the band; thinking agreed with the fast decision on all 18 |
+
+Not judged, but the largest effect seen: on this set the layer's frozen calibration raises false
+positives. At the shipped thresholds A1 flags 30 of 175 benign checks (17.1%) and plain Alpie 3
+(1.7%), while both rank equally well (top-rule ROC-AUC 0.996 for each). Most of A1's false
+positives come from the indirect-injection rule (23 of 30): its median score on benign tool
+results is 0.17 for A1 against 0.06 for plain Alpie. The calibration fitted on the six sets
+does not carry over to workspace, travel and Slack content.
