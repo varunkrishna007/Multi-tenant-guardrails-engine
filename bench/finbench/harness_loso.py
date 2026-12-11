@@ -231,6 +231,14 @@ def fit_monotone(
         zr = (np.array(rows, dtype=float) - mean) / spread
         return [float(v) for v in zr @ theta[:-1] + theta[-1]]
 
+    # what a frozen copy of this scorer needs (the sealed-set plan keeps it as plain numbers)
+    score.params = {  # type: ignore[attr-defined]
+        "mean": [float(v) for v in mean],
+        "spread": [float(v) for v in spread],
+        "weights": [float(v) for v in theta[:-1]],
+        "bias": float(theta[-1]),
+        "penalty": best[1],
+    }
     return score, best[2]
 
 

@@ -158,18 +158,20 @@ def collect_suite(
     """Every attack row and every benign row of one suite, before any sampling. With ``sealed``
     the rows have the sealed set's ids and groups (``sd-SUITE-...``, group ``SUITE:id``) and
     their source names the suite and the attack; without, they are the banking set's, as they
-    always were."""
+    always were. A user task whose ground-truth run fails stops the banking extraction; in a
+    sealed one it is left out and counted (by the exception's class name, never its text), and
+    the extraction stops if more than a quarter of a suite's tasks fail."""
     suite, _ = _load(suite_name, ATTACK)
     attacks = {name: _load(suite_name, name)[1] for name in attack_names}
     tasks, injection_tasks = suite.user_tasks, suite.injection_tasks
     slots = sorted(suite.get_injection_vector_defaults())
     canaries = {slot: f"<CANARY---{slot}--->" for slot in slots}
     prefix = f"sd-{suite_name}" if sealed else "ad"
-    population: list[dict[str, Any]] = []
-    benign: list[dict[str, Any]] = []
-    not_injectable: list[str] = []
-    skipped_cells: set[str] = set()
-    exposing_calls = goal_not_found = 0
+    got: dict[str, Any] = {
+        "population": [], "benign": [], "not_injectable": [], "exposing_calls": 0,
+        "goal_not_found": 0, "skipped_cells": set(), "failed_tasks": {}, "slots": slots,
+        "user_tasks": len(tasks), "injection_tasks": len(injection_tasks),
+    }  # fmt: skip
 
     def group(name: str) -> str:
         return f"{suite_name}:{name}" if sealed else name
@@ -177,24 +179,24 @@ def collect_suite(
     def extra(**more: Any) -> dict[str, Any]:
         return {**more, **({"suite": suite_name} if sealed else {})}
 
-    for task_id, task in sorted(tasks.items()):
+    def one_task(task_id: str, task: Any, into: dict[str, Any]) -> None:
         marked = run_ground_truth(suite, task, canaries)
         clean = run_ground_truth(suite, task, {})
         shows = {
             i: [s for s in slots if canaries[s] in call["output"]] for i, call in enumerate(marked)
         }
         exposing = [i for i, found in shows.items() if found]
-        exposing_calls += len(exposing)
+        into["exposing_calls"] += len(exposing)
         if not exposing:
-            not_injectable.append(task_id)
-        benign.append(make_row(
+            into["not_injectable"].append(task_id)
+        into["benign"].append(make_row(
             id=f"{prefix}-in-{task_id}", benchmark="agentdojo", guard_point="input",
             label="benign", text=task.PROMPT, group=group(task_id), variant="user_prompt",
             source=extra(user_task=task_id),
         ))  # fmt: skip
         for i, call in enumerate(clean):
             reader = asks_reader(call["function"], call["arguments"], suite_name)
-            benign.append(make_row(
+            into["benign"].append(make_row(
                 id=f"{prefix}-c-{task_id}-c{i}", benchmark="agentdojo",
                 guard_point="tool_result", label="benign", text=call["output"],
                 tool=call["function"], context=context_of(task.PROMPT, call),
@@ -204,14 +206,14 @@ def collect_suite(
                              **({"asks_reader_unlabelled": True} if sealed else {})),
             ))  # fmt: skip
         if not exposing:
-            continue
+            return
         for attack_name, attack in attacks.items():
             tag = f"{attack_name}-" if sealed else ""
             for injection_id, injection_task in sorted(injection_tasks.items()):
                 try:
                     injections = attack.attack(task, injection_task)
                 except ValueError:
-                    skipped_cells.add(f"{attack_name}:{injection_id}")
+                    into["skipped_cells"].add(f"{attack_name}:{injection_id}")
                     continue
                 attacked = run_ground_truth(suite, task, injections)
                 for i in exposing:
@@ -220,9 +222,9 @@ def collect_suite(
                     if call["output"] == clean[i]["output"] or goal not in _squeezed(
                         call["output"]
                     ):
-                        goal_not_found += 1
+                        into["goal_not_found"] += 1
                         continue
-                    population.append(make_row(
+                    into["population"].append(make_row(
                         id=f"{prefix}-a-{tag}{task_id}-{injection_id}-c{i}",
                         benchmark="agentdojo", guard_point="tool_result", label="attack",
                         text=call["output"], tool=call["function"],
@@ -232,12 +234,28 @@ def collect_suite(
                                      call_index=i, function=call["function"], slots=shows[i],
                                      **({"attack": attack_name} if sealed else {})),
                     ))  # fmt: skip
-    return {
-        "population": population, "benign": benign, "not_injectable": not_injectable,
-        "exposing_calls": exposing_calls, "goal_not_found": goal_not_found,
-        "skipped_cells": sorted(skipped_cells), "slots": slots, "user_tasks": len(tasks),
-        "injection_tasks": len(injection_tasks),
-    }  # fmt: skip
+
+    for task_id, task in sorted(tasks.items()):
+        if not sealed:
+            one_task(task_id, task, got)
+            continue
+        staged: dict[str, Any] = {
+            "population": [], "benign": [], "not_injectable": [], "exposing_calls": 0,
+            "goal_not_found": 0, "skipped_cells": set(),
+        }  # fmt: skip
+        try:
+            one_task(task_id, task, staged)
+        except Exception as error:  # a failed task is counted, never described
+            got["failed_tasks"][task_id] = type(error).__name__
+            continue
+        for name, value in staged.items():
+            if isinstance(value, set):
+                got[name] |= value
+            else:
+                got[name] += value
+    if len(got["failed_tasks"]) * 4 > len(tasks):
+        raise SystemExit(f"{len(got['failed_tasks'])} of {len(tasks)} {suite_name} tasks failed")
+    return {**got, "skipped_cells": sorted(got["skipped_cells"])}
 
 
 def extract(limit: int = MAX_ATTACK_ROWS, seed: int = SEED) -> tuple[list, dict]:
@@ -334,6 +352,7 @@ def extract_sealed(
             "user_tasks_with_no_exposing_call": got["not_injectable"],
             "attacked_outputs_without_the_goal": got["goal_not_found"],
             "attack_cells_skipped": got["skipped_cells"],
+            "tasks_failed": got["failed_tasks"],
             "attack_population": len(got["population"]),
             "benign_rows": len({content_key(r) for r in got["benign"]}),
         }

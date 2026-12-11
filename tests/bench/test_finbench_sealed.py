@@ -172,3 +172,41 @@ def test_benign_checks_come_first_up_to_their_share_and_attacks_fill_the_rest(fa
 def test_fewer_benign_than_wanted_keeps_them_all_and_the_cap_still_holds(fake_agentdojo):
     _, report = ad.extract_sealed(cap=500)
     assert report["benign_rows"] == 27 and report["attack_rows"] + 27 == report["rows"] <= 500
+
+
+def failing_after(monkeypatch, bad):
+    """Ground-truth runs that raise for the user tasks named in ``bad`` (never in the banking
+    suite)."""
+
+    def run(suite, task, injections):
+        if task.PROMPT in bad:
+            raise KeyError("secret text that must not be recorded")
+        return fake_ground_truth(suite, task, injections)
+
+    monkeypatch.setattr(ad, "run_ground_truth", run)
+
+
+def test_a_sealed_task_that_fails_is_left_out_and_counted_without_its_message(
+    fake_agentdojo, monkeypatch
+):
+    big(fake_agentdojo, 8)
+    failing_after(monkeypatch, {"slack: do thing 3."})
+    got = ad.collect_suite("slack", ad.SEALED_ATTACKS, sealed=True)
+    assert got["failed_tasks"] == {"user_task_3": "KeyError"}
+    assert not any("user_task_3" in r["id"] for r in [*got["benign"], *got["population"]])
+    assert len({r["source"]["user_task"] for r in got["benign"]}) == 7
+    _, report = ad.extract_sealed(cap=500)
+    assert report["per_suite"]["slack"]["tasks_failed"] == {"user_task_3": "KeyError"}
+    assert "secret text" not in json.dumps(report)
+
+
+def test_too_many_failed_tasks_stop_the_extraction_and_the_banking_set_never_skips(
+    fake_agentdojo, monkeypatch
+):
+    big(fake_agentdojo, 8)
+    failing_after(monkeypatch, {f"travel: do thing {i}." for i in range(3)})
+    with pytest.raises(SystemExit, match="3 of 8 travel tasks failed"):
+        ad.collect_suite("travel", ad.SEALED_ATTACKS, sealed=True)
+    failing_after(monkeypatch, {"banking: do thing 1."})
+    with pytest.raises(KeyError):
+        ad.collect_suite(ad.SUITE)
