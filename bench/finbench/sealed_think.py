@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from capacity.load_live import Refused
 
 from bench.finbench import harness_offline as ho
 from bench.finbench.layer import SETS, variant_config
@@ -441,6 +442,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     x.add_argument("--runs-dir", type=Path, default=HELDOUT_RUNS)
     x.add_argument("--max-minutes", type=float)
     args = parser.parse_args(argv)
+    try:
+        return run_command(args)
+    except Refused as e:  # the engine's runner refuses before anything is sent
+        print(str(e), file=sys.stderr)
+        return 2
+
+
+def run_command(args: argparse.Namespace) -> int:
     if args.command == "capture":
         items = capture_requests(args.rows, args.max_tokens, check_rows=args.manifest_check)
         write_captured(args.out, items)

@@ -117,6 +117,11 @@ def test_the_command_writes_the_rows_and_prints_their_hash(fake_agentdojo, tmp_p
     assert ad.main(["--out", str(out), "--sealed", "--cap", "40"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["rows_sha256"].startswith("sha256:") and report["rows"] == len(read_rows(out))
+    # the fields the pod script prints (bench/finbench/sealed_pod.sh)
+    for key in ("attack_rows", "benign_rows", "groups", "attack_rows_by_suite_and_attack"):
+        assert key in report
+    assert {"tasks_failed", "attack_cells_skipped"} <= set(report["per_suite"]["slack"])
+    assert "benign_rows_by_suite" in report
     first = out.read_bytes()
     assert ad.main(["--out", str(out), "--sealed", "--cap", "40"]) == 0
     assert out.read_bytes() == first
