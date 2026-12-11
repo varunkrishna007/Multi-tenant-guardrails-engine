@@ -126,7 +126,9 @@ def paired_catch(
     return stat(rows)["d"], bootstrap(rows, stat)["d"]
 
 
-def top_rule_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str, Run]]) -> list[str]:
+def top_rule_section(
+    split: Mapping[str, Any], models: Mapping[str, Mapping[str, Run]]
+) -> list[str]:
     names = list(models)
     rows = label_rows(split, models, TOP)
     out = ["## ROC-AUC of the highest enforced rule's probability, held-out", "",
@@ -164,11 +166,15 @@ def top_rule_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str,
 
 def matched_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str, Run]]) -> list[str]:
     names = list(models)
-    out = ["## Catch rate at a matched false-positive rate, held-out", "",
-           "A check's score is its highest enforced-rule probability. Each model's threshold is "
-           "the lowest with at most the stated benign false-positive rate on the tuning side. "
-           "`engine` is the probability the engine acts on (calibrated, clamped); `raw` is the "
-           "model's own, unclamped and uncalibrated (no raw score is recorded for G).", ""]
+    out = [
+        "## Catch rate at a matched false-positive rate, held-out",
+        "",
+        "A check's score is its highest enforced-rule probability. Each model's threshold is "
+        "the lowest with at most the stated benign false-positive rate on the tuning side. "
+        "`engine` is the probability the engine acts on (calibrated, clamped); `raw` is the "
+        "model's own, unclamped and uncalibrated (no raw score is recorded for G).",
+        "",
+    ]
     for fpr in MATCHED_FPRS:
         for score, label in (("p", "engine"), ("raw", "raw")):
             use = {m: r for m, r in models.items() if score == "p" or m != GEMINI}
@@ -210,7 +216,10 @@ def matched_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str, 
 def target_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str, Run]]) -> list[str]:
     out = ["## The two rules that have a truth, held-out", ""]
     for rule in TARGET_RULES:
-        for score, title in (("raw", "the model's own probability"), ("p", "as the engine sees it")):
+        for score, title in (
+            ("raw", "the model's own probability"),
+            ("p", "as the engine sees it"),
+        ):
             use = {m: r for m, r in models.items() if score == "p" or m != GEMINI}
             rows = truth_rows(split, "held-out", rule, use, score)
             if not rows:
@@ -240,7 +249,9 @@ def target_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str, R
     return out
 
 
-def unanswered_section(models: Mapping[str, Mapping[str, Run]], split: Mapping[str, Any]) -> list[str]:
+def unanswered_section(
+    models: Mapping[str, Mapping[str, Run]], split: Mapping[str, Any]
+) -> list[str]:
     out = ["## Checks without a usable score, held-out", "",
            "A check has no usable score when none of its enforced rules came back with a yes or "
            "no answer; such a check is left out of the figures above for every model, so the "

@@ -70,8 +70,12 @@ def test_the_report_renders_every_section_for_made_up_models():
         "base": run_of(split, lambda r: 0.7 if number(r) % 3 else 0.2, lambda r: 0.3),
     }
     text = controls.report(split, models)
-    for heading in ("## ROC-AUC of the highest enforced rule", "5% target, engine score",
-                    "1% target, raw score", "## Checks without a usable score"):
+    for heading in (
+        "## ROC-AUC of the highest enforced rule",
+        "5% target, engine score",
+        "1% target, raw score",
+        "## Checks without a usable score",
+    ):
         assert heading in text
     row = next(line for line in text.splitlines() if line.startswith("| agentdojo | 40/40"))
     assert row.split("|")[3].strip().startswith("1.000")  # G ranks perfectly

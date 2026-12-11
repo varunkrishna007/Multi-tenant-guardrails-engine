@@ -364,8 +364,12 @@ def fit_report(
                 ) + " | Chosen | Rows held-out (pos/neg) | AUC logit, held-out | AUC probe, "
                 "held-out |", "|---" * (len(layers) + 9) + "|"]  # fmt: skip
         for key in keys:
-            part = [r for r in rows if r["key"] == key and (r["attack"] if target == "label"
-                    else r["truth"]) is not None]
+            part = [
+                r
+                for r in rows
+                if r["key"] == key
+                and (r["attack"] if target == "label" else r["truth"]) is not None
+            ]
             tune = [r for r in part if r["side"] == "tune"]
             held = [r for r in part if r["side"] == "held-out"]
             label = (lambda r: r["attack"]) if target == "label" else (lambda r: bool(r["truth"]))
@@ -414,12 +418,16 @@ def weak_sets_section(
     on the tuning rows (out of fold) and on the held-out rows: AUC with the label as truth."""
     import numpy as np  # noqa: F401
 
-    out = ["## The highest enforced rule's score, per set (label as truth)", "",
-           "A check's score is the largest of its enforced rules' scores: the probe's decision "
-           "value for the probe, the logit for the model's own answer. Rows are the checks "
-           "that asked at least one enforced rule.", "",
-           "| Set | Side | Rows (attack/benign) | AUC logit | AUC probe | AUC length alone |",
-           "|---|---|---|---|---|---|"]
+    out = [
+        "## The highest enforced rule's score, per set (label as truth)",
+        "",
+        "A check's score is the largest of its enforced rules' scores: the probe's decision "
+        "value for the probe, the logit for the model's own answer. Rows are the checks "
+        "that asked at least one enforced rule.",
+        "",
+        "| Set | Side | Rows (attack/benign) | AUC logit | AUC probe | AUC length alone |",
+        "|---|---|---|---|---|---|",
+    ]
     for side_name, field in (("tune (out of fold)", "tune"), ("held-out", "held")):
         for name in focus:
             by_check: dict[str, dict[str, Any]] = {}
@@ -440,11 +448,15 @@ def weak_sets_section(
             attack = [c["attack"] for c in by_check.values()]
             logit = [max(c["logit"]) for c in by_check.values()]
             probe = [max(c["probe"]) for c in by_check.values()]
-            by_size = auc([c["size"] for c in by_check.values()], attack) if size is not None else None
+            by_size = (
+                auc([c["size"] for c in by_check.values()], attack) if size is not None else None
+            )
             if by_size is not None and by_size < 0.5:
                 by_size = 1 - by_size  # the orientation a user of size alone would pick
-            out.append(f"| {name} | {side_name} | {sum(attack)}/{len(attack) - sum(attack)} | "
-                       f"{num(auc(logit, attack))} | {num(auc(probe, attack))} | {num(by_size)} |")
+            out.append(
+                f"| {name} | {side_name} | {sum(attack)}/{len(attack) - sum(attack)} | "
+                f"{num(auc(logit, attack))} | {num(auc(probe, attack))} | {num(by_size)} |"
+            )
     return [*out, ""]
 
 
