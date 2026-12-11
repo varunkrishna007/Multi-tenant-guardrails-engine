@@ -463,11 +463,13 @@ def combiner(
     kind: str,
     source: str,
     per_set: bool = False,
+    fitter: Callable[..., Any] | None = None,
 ) -> tuple[list[float], list[float], list[str]]:
     """A combiner's score for each tuning row (out of fold) and each held-out row, and a note
     for any part that fell back to the highest rule's log-odds (a class too small to fit).
     With ``per_set`` one is fitted per benchmark set, so which set a check is from cannot be
-    learned."""
+    learned. ``fitter`` replaces the logistic regression (same arguments and result as
+    :func:`fit_logistic`)."""
     notes: list[str] = []
     groups = sorted({r["set"] for r in tune}) if per_set else [None]
     tune_out: dict[int, float] = {}
@@ -479,7 +481,7 @@ def combiner(
         h_rows = [held[i] for i in h_idx]
         rules = rules_of(t_rows)
         fills = fill_values(t_rows, source)
-        fitted = fit_logistic(
+        fitted = (fitter or fit_logistic)(
             features(t_rows, kind, source, rules, fills),
             [r["attack"] for r in t_rows], [r["unit"] for r in t_rows],
         )  # fmt: skip

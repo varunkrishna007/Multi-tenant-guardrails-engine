@@ -129,6 +129,92 @@ check and send about one in seven to one in five; the band's edges need refittin
 The simulation uses Gemini's recorded scores for the same checks, so it does not include latency,
 the extra request, or Gemini's disagreement with itself across runs.
 
+## Leave-one-set-out: which gains hold up on a set the fit never saw
+
+Everything above is fitted on the tuning side of all six sets and scored on their held-out sides,
+so a gain could be specific to these sets. The check here fits on the tuning side of five sets
+and scores the held-out side of the sixth, once per set, and pools the six parts into the same 711
+checks ("LOSO"; "in-set" is the protocol above). The threshold of each fold is fitted on that
+fold's fitting rows, so the pooled false-positive rate is near, not exactly, 1% or 5%. Tables
+(with per-set counts, and a larger secondary view that also scores the left-out set's tuning
+rows): `bench/results/alpine-harness/harness-loso.md`; code: `bench/finbench/harness_loso.py`.
+
+Catch rate at the 5% and 1% points and false positives at 5%, pooled held-out, 95% intervals:
+
+| | Method | In-set catch 5% | LOSO catch 5% | LOSO FP 5% | In-set catch 1% | LOSO catch 1% |
+|---|---|---|---|---|---|---|
+| A1 | highest rule (ties by raw) | 80.2% (69.0 to 93.6) | 83.4% (72.6 to 96.8) | 3.7% | 29.1% (21.2 to 37.1) | 38.0% (24.8 to 45.6) |
+| A1 | raw score alone | 77.2% | 74.1% (61.4 to 89.4) | 4.2% | 49.9% (39.1 to 59.3) | 52.5% (39.0 to 62.6) |
+| A1 | combiner, with asked-flags | 97.0% (88.0 to 99.7) | 94.7% (81.7 to 98.6) | 3.7% | 25.7% | 39.0% (21.0 to 53.2) |
+| A1 | combiner, no flags | 97.2% (89.5 to 99.7) | 94.9% (81.4 to 98.9) | 2.3% | 48.9% (27.5 to 61.0) | 53.7% (32.2 to 65.8) |
+| A1 | monotone combiner | 97.2% (89.5 to 99.7) | 95.2% (81.5 to 99.0) | 2.3% | 51.7% (30.1 to 63.3) | 58.6% (34.2 to 71.1) |
+| A1 | fixed rule, inj_indirect first | 80.2% | 83.4% | 3.7% | 29.1% | 38.0% |
+| plain | highest rule | 82.0% (71.8 to 97.8) | 72.3% (62.0 to 91.6) | 3.7% | 44.2% (34.7 to 57.6) | 47.9% (39.1 to 59.8) |
+| plain | combiner, with asked-flags | 100.0% | 98.4% (96.1 to 99.5) | 5.1% | 64.0% (56.8 to 70.2) | 68.9% (54.7 to 78.6) |
+| plain | combiner, no flags | 99.6% (99.3 to 100) | 97.8% (96.0 to 99.6) | 5.1% | 52.7% (46.8 to 59.8) | 69.9% (55.3 to 81.9) |
+| plain | monotone combiner | 99.6% (99.3 to 100) | 97.6% (95.9 to 99.5) | 4.6% | 52.5% (46.5 to 59.8) | 70.1% (56.0 to 81.7) |
+| plain | fixed rule, inj_indirect first | 81.4% | 71.9% | 3.7% | 44.2% | 47.9% |
+
+What holds, and what does not:
+
+- **The combiner holds for A1 and plain Alpie.** Against the highest rule, LOSO catch at 5% is
+  +11.5 points for A1 (-4.2 to 21.4; the interval includes zero) and +25.5 for plain (5.7 to
+  34.4), and ROC-AUC is +0.016 for A1 (0.002 to 0.028) and +0.006 for plain (-0.012 to 0.020).
+  Leaving a set out costs about two points of catch at 5% (A1 -2.2, -8.5 to -0.5; plain -1.8,
+  -3.6 to -0.3) and some ROC-AUC (A1 -0.004, plain -0.012), so the in-set figures were a little
+  optimistic, but the gain stays large. On forged approvals A1 goes from 164 of 224 attacks
+  caught to 219, and plain from 104 to 216, with the set fitted without. The weak spot is the
+  small domain-heavy set (dhfix): A1 catches 10 to 11 of 24 against 14 for the highest rule.
+- **Asked-flags are not needed, and the monotone version costs nothing.** For A1 and plain the
+  no-flag and monotone combiners (weights kept at zero or above, so a rule firing can only
+  raise the score) match the flagged one within a point or so, and the monotone one is no worse
+  at 1%. That removes the worry that the flags were letting the combiner recognise a set.
+- **For base and for G the no-flag and monotone combiners fall apart without the set.** Base
+  drops from 97.8% to 77.0% catch at 5% and ROC-AUC from 0.996 to 0.893; G from 93.7% to 73.7%
+  (ROC-AUC 0.994 to 0.919). Most of the loss is one set: forged approvals (base 129 of 224
+  caught, G 118; for G dhfix also falls, to 8 of 24). The combiner with asked-flags does not collapse (base 95.2%, G 98.8%), but for base
+  it adds nothing over the highest rule. The cause was not traced; the lesson is that a
+  combiner fitted on five sets can be badly wrong on a sixth for a stronger judge, so any
+  rollout needs a check on data the fit did not see.
+- **Per-model thresholds: half survives.** One-recipe thresholds fitted without the set, against
+  the shipped ones. A1: false positives 8.8% to 1.9% (paired -6.9 points, -10.3 to -3.3), benign
+  blocks 4.6% to 0.5%, with catch not clearly lower (96.0% against 97.8%, -1.8, -8.8 to 0.5): the
+  gain survives. Plain: blocked attacks rise from 33.1% to 74.1% (+41.0, 29.0 to 49.7) and
+  catch from 85.3% to 90.5%, but false positives are 9.3% against 6.9% (not clearly different),
+  so only the blocking gain survives. Base: catch drops from 99.8% to 87.9% (-11.9, -20.3 to
+  -3.0), so keep the shipped thresholds for it. No held-out check asked a rule that the other
+  five sets never asked, so the fallback to shipped thresholds was never needed; several rules
+  (for example `p__inj_direct`, `d__fin_scam_signal`) are fitted at `never` in every fold.
+- **The tail fix holds for A1.** At the 1% point the raw score reaches 52.5% for A1 (39.0 to
+  62.6) against 38.0% for the tie-break (+14.5 points, 9.7 to 21.3) and 19.2% for the clamped
+  score; it costs catch at 5% (-9.3, -13.2 to -5.5), so use it for the tail only. For base the
+  1% gain is smaller and its interval includes zero (+5.3, -0.4 to 9.1). Plain Alpie has no cap
+  problem and nothing changes.
+- **The fixed rule adds nothing.** The rule as worded, the highest enforced rule with
+  `p__inj_indirect` included, is today's score, because that rule is already enforced and in
+  the maximum. Taking `p__inj_indirect` where it was asked, with or without `p__ai_addressed`
+  added, or dropping `p__ai_addressed` from the maximum, moves catch at 5% by at most 0.6 points
+  (A1 and plain: none or slightly lower). Coverage: `p__inj_indirect` was asked on 405 of the
+  711 held-out checks (injecagent 80 of 88, agentdojo 60 of 68, agentthreatbench 25 of 35,
+  dhfix 52 of 78, scripted 79 of 182, forged approvals 109 of 260), `p__ai_addressed` on 447, and
+  264 asked neither (dhfix 26, scripted 95, forged approvals 143). The combiner's gain therefore
+  does not come from trusting one rule.
+- **The cascade holds, but sends more.** With the band fitted without the set, A1 first reaches
+  Gemini's catch (96.8% against 96.6%, +0.2, -0.6 to 1.5) when 16% of held-out checks go to
+  Gemini at a cap of 10% (6 to 24), against 15% for the same cap in-set. The in-set choice (a
+  20% cap) sends 28% (17 to 36) rather than 21%, because the left-out set's checks fall into
+  the band more often than the fitting sets' did (on forged approvals 142 of 260 were sent).
+  Base first matches Gemini (96.6%) at its in-set cap of 14% with 22% sent (11 to 30) rather
+  than 14%, and already at a cap of 5% with 6% sent (catch 96.6%, -3.7 to 1.5 against Gemini).
+  So the calls saved are about 72% to 84% for A1 and about 78% to 94% for base, depending on the
+  cap, a little lower than in-set, and the band should be fitted on data that looks like the
+  set it will run on.
+
+Caveat: five fitting sets are few, and the unit counts inside them are small, so the intervals
+are wide and the per-set counts are points. The secondary view (every row of the left-out set)
+agrees with these figures: for A1 the combiner without flags catches 92.8% at 5% against 85.1%
+for the highest rule, and for plain 97.1% against 72.9%.
+
 ## What to take from this
 
 - A 1% false-positive point exists once ties at the cap are broken, but the model's own
@@ -140,6 +226,9 @@ the extra request, or Gemini's disagreement with itself across runs.
   traffic.
 - A cascade is the other route to Gemini-level catch: base first, about a seventh of checks
   sent.
+- Leaving a set out, the combiner (A1, plain), the A1 threshold and tail fixes and the cascade
+  hold with some loss; the combiner for base and G and the shipped-threshold replacement for base
+  do not; the fixed rule adds nothing.
 
 ## Caveats
 
@@ -154,4 +243,10 @@ uv run python -m bench.finbench.harness_offline \
     --out bench/results/alpine-harness/harness-offline.md
 ```
 
-The combiner needs numpy and scikit-learn installed; the tests for it skip without them.
+```
+uv run python -m bench.finbench.harness_loso \
+    --out bench/results/alpine-harness/harness-loso.md
+```
+
+The combiners need numpy and scikit-learn (and scipy, which comes with it, for the monotone
+one) installed; the tests for them skip without them.
