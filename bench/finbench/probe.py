@@ -178,7 +178,8 @@ def verify(work_dir: Path, model: str, out: Path, sample: int, base_url: str) ->
             p_yes, mass, problem = read_probability(parsed)
             prompt, _, _ = read_usage(parsed)
             lines.append(json.dumps({"seq": seq_id(item), "prompt_tokens": prompt,
-                                     "p_yes": p_yes, "mass": mass, "problem": problem}))  # fmt: skip
+                                     "p_yes": p_yes, "mass": mass,
+                                     "problem": problem}))  # fmt: skip
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(lines)
 
@@ -245,7 +246,7 @@ def extract(work_dir: Path, repo: str, revision: str, limit: int | None = None) 
                         logits_to_keep=1)  # fmt: skip
             for slot, layer_index in enumerate(picks):
                 states[index, slot] = out.hidden_states[layer_index][0, -1].float().cpu().numpy()
-            logit, mass = own_logit(out.logits[0, -1], tokenizer)
+            logit, _mass = own_logit(out.logits[0, -1], tokenizer)
         logits_out[index] = logit
         sid = seq_id(item)
         if sid in seen and seen[sid]["p_yes"] is not None:
@@ -353,12 +354,13 @@ def fit_report(
            f"Layers (of the language model, 0 is the embedding): {layers}. One probe per rule "
            "and layer: standardised state, L2 logistic regression, strength chosen by grouped "
            "cross-validation (groups are the split's units). Tuning-side AUCs are out-of-fold; "
-           "the held-out side is scored once, with the layer the tuning side chose.", ""]  # fmt: skip
+           "the held-out side is scored once, with the layer the tuning side chose.",
+           ""]  # fmt: skip
     keys = sorted({r["key"] for r in rows})
     results: dict[str, Any] = {}
     for target in ("label", "truth"):
         out += [f"## Target: {'attack/benign label' if target == 'label' else 'the rule truth'}",
-                "", "| Rule | Rows tune (pos/neg) | AUC logit, tune | AUC length alone, tune | AUC length "
+                "", "| Rule | Rows tune (pos/neg) | AUC logit, tune | AUC length alone, tune | AUC length "  # noqa: E501
                 "alone, held-out | " + " | ".join(
                     f"AUC probe L{layer}, tune" for layer in layers
                 ) + " | Chosen | Rows held-out (pos/neg) | AUC logit, held-out | AUC probe, "
@@ -404,7 +406,7 @@ def fit_report(
             results[(target, key)] = {"best": best, "tune": tune, "held": held}
             by_layer = " | ".join(num(tune_auc[s]) for s in range(len(layers)))
             out.append(f"| {key} | {int(y.sum())}/{int((~y).sum())} | {num(tune_logit)} | "
-                       f"{num(t_auc_size)} | {num(h_auc_size)} | {by_layer} | L{layers[best]} | {int(hy.sum())}/{int((~hy).sum())} | "
+                       f"{num(t_auc_size)} | {num(h_auc_size)} | {by_layer} | L{layers[best]} | {int(hy.sum())}/{int((~hy).sum())} | "  # noqa: E501
                        f"{num(h_auc_logit)} | {num(h_auc_probe)} |")  # fmt: skip
         out.append("")
     out += weak_sets_section(results, enforced, focus, size if lengths else None)

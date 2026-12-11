@@ -165,7 +165,6 @@ def top_rule_section(
 
 
 def matched_section(split: Mapping[str, Any], models: Mapping[str, Mapping[str, Run]]) -> list[str]:
-    names = list(models)
     out = [
         "## Catch rate at a matched false-positive rate, held-out",
         "",
@@ -291,7 +290,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--split-file", type=Path, default=SPLIT)
     parser.add_argument("--alpie-runs", type=Path, default=ALPIE_RUNS)
     parser.add_argument("--control", action="append", default=[], metavar="NAME=DIR",
-                        help="a control's run directory (heldout-/tune-/calibration- inside)")  # fmt: skip
+                        help="a control's run directory "
+                        "(heldout-/tune-/calibration- inside)")  # fmt: skip
     parser.add_argument("--out-dir", type=Path, help="write controls-NAME.md here, one per control")
     args = parser.parse_args(argv)
     controls = {}
