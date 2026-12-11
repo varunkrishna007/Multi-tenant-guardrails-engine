@@ -123,6 +123,14 @@ vllm serve 169Pi/Alpie_seed \
   `generation_config.json`. The adapter sets `temperature` 0.
 - The model needs a vLLM release that supports Qwen3.5; read its model card.
 
+The adapter config has a `min_mass` option (default 0, off): when the yes and no tokens together
+hold less than that share of the first token's probability, the question has no answer and the
+rule's fail mode applies, instead of a score made from what is left of yes and no. Every run here
+used the default. In the recorded Alpie runs the share was below 0.5 for 2 of 49,992 answered
+questions (lowest 0.41), so a floor of 0.5 would have changed almost nothing for Alpie. For the
+two control models it would not: 417 questions were below 0.5, 198 of them on the payment-instruction
+rule. Set it for a deployment after checking the share on your own traffic.
+
 From the machine that runs the benchmark, open the tunnel and check the model answers:
 
 ```bash

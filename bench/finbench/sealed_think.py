@@ -420,11 +420,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     s = sub.add_parser("smoke", help="two made-up questions through the thinking request")
     server(s)
-    s.add_argument("--max-tokens", type=int, default=768)
+    s.add_argument("--max-tokens", type=int, default=None, help="default: the frozen cap")
+    s.add_argument("--frozen", type=Path, default=FROZEN)
     c = sub.add_parser("capture", help="the layer's thinking requests for rows (offline)")
     c.add_argument("--rows", required=True, type=Path)
     c.add_argument("--out", required=True, type=Path)
-    c.add_argument("--max-tokens", type=int, default=768)
+    c.add_argument("--max-tokens", type=int, default=None, help="default: the frozen cap")
+    c.add_argument("--frozen", type=Path, default=FROZEN)
     c.add_argument("--manifest-check", action="store_true", help="the rows are a manifest's")
     t = sub.add_parser("think", help="think on the checks in the band")
     server(t)
@@ -449,14 +451,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
 
+def thinking_cap(args: argparse.Namespace) -> int:
+    """The token cap of the thinking requests: ``--max-tokens`` if given, else the frozen
+    settings'."""
+    if args.max_tokens is not None:
+        return int(args.max_tokens)
+    frozen = json.loads(args.frozen.read_text(encoding="utf-8"))
+    return int(frozen["thinking"]["max_tokens"])
+
+
 def run_command(args: argparse.Namespace) -> int:
     if args.command == "capture":
-        items = capture_requests(args.rows, args.max_tokens, check_rows=args.manifest_check)
+        items = capture_requests(args.rows, thinking_cap(args), check_rows=args.manifest_check)
         write_captured(args.out, items)
         print(f"{len(items)} requests for {len({i['id'] for i in items})} checks")
         return 0
     if args.command == "smoke":
-        replies = smoke(args.base_url, args.model, args.max_tokens)
+        replies = smoke(args.base_url, args.model, thinking_cap(args))
         for (text, _, _), reply in zip(SMOKE_QUESTIONS, replies, strict=True):
             print(json.dumps({"question": text, **reply}, sort_keys=True))
         ok = all(r.get("problem") is None for r in replies)

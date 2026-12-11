@@ -7,7 +7,10 @@ benchmark sets and score the held-out side of the same six. That cannot tell a g
 carries to a set the fit never saw from one that is specific to these sets. Here, for each set
 in turn, everything is fitted on the **tuning side of the other five** and scored on the
 **held-out side of the left-out set**; the six parts are pooled into the same 711 checks. The
-tuning side of the left-out set is a larger, secondary view (it was never used to fit).
+tuning side of the left-out set is a larger, secondary view. That set's own tuning rows were
+not used to fit, but the other sets' tuning rows were, and some sets share units (the direct-harm
+fix set reuses InjecAgent's attacker tools; the scripted and forged-approval sets are AgentDojo
+tasks), so the secondary view is not independent of the fit. The held-out view is.
 
 Methods: the highest rule's score (as the engine sees it, with ties at the cap broken by the
 raw score, and the raw score alone for the tail), the one-recipe per-rule thresholds, the
@@ -711,8 +714,12 @@ def report(split: Mapping[str, Any], models: Mapping[str, Mapping[str, Run]]) ->
         "### Secondary view: every row of the left-out set",
         "",
         "The same LOSO fits scored on the tuning and held-out rows of each left-out set "
-        "together (the tuning rows of that set were not used to fit). More checks, so tighter "
-        f"intervals ({SECONDARY_DRAWS} bootstrap draws); the sets' unit counts are still small.",
+        "together. The set's own tuning rows were not used to fit, but the other sets' were, "
+        "and some sets share units (the direct-harm fix set reuses InjecAgent's attacker "
+        "tools; the scripted and forged-approval sets are AgentDojo tasks), so the tuning "
+        "rows are not independent of the fit: read the held-out rows for the claim. More "
+        f"checks, so tighter intervals ({SECONDARY_DRAWS} bootstrap draws); the sets' unit "
+        "counts are still small.",
         "",
         *secondary,
     ]

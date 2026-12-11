@@ -214,3 +214,13 @@ positives. At the shipped thresholds A1 flags 30 of 175 benign checks (17.1%) an
 positives come from the indirect-injection rule (23 of 30): its median score on benign tool
 results is 0.17 for A1 against 0.06 for plain Alpie. The calibration fitted on the six sets
 does not carry over to workspace, travel and Slack content.
+
+## Limits of the pre-registration
+
+The freeze is a procedure, not something the code enforces. `sealed_freeze` overwrites its
+output without a guard, the pod script checks only that the frozen file exists, and
+`sealed_report` scores whatever thinking file it is given. What makes the freeze checkable is
+the git history: the frozen settings, the rows' sha256 and the amendment were each committed
+before the commit holding the records and the report. Four variants were tested with no
+correction for multiple comparisons; V2's interval is far enough from zero that a correction
+would not change its verdict, and the three failures would stay failures.

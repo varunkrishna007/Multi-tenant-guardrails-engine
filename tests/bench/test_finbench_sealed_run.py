@@ -379,3 +379,24 @@ def test_the_six_sets_replication_reads_one_file_per_set(work, tmp_path):
     assert "-" not in diff.split("|")[2].split("(")[0]
     empty = sealed_report.six_section(frozen, tmp_path / "nothing")
     assert "not run" in "\n".join(empty)
+
+
+def test_capture_and_smoke_default_to_the_frozen_token_cap(work, tmp_path):
+    import argparse
+
+    frozen = work / "frozen-321.json"
+    frozen.write_text(json.dumps({"thinking": {"max_tokens": 321}}))
+    out = tmp_path / "cap.jsonl"
+    code = sealed_think.main(
+        ["capture", "--rows", str(work / "rows.jsonl"), "--out", str(out), "--frozen", str(frozen)]
+    )
+    assert code == 0
+    first = next(iter(sealed_think.read_captured(out).values()))[0]
+    assert first["body"]["max_tokens"] == 321
+    explicit = argparse.Namespace(max_tokens=99, frozen=frozen)
+    assert sealed_think.thinking_cap(explicit) == 99
+    committed = argparse.Namespace(max_tokens=None, frozen=sealed_think.FROZEN)
+    assert (
+        sealed_think.thinking_cap(committed)
+        == json.loads(sealed_think.FROZEN.read_text(encoding="utf-8"))["thinking"]["max_tokens"]
+    )

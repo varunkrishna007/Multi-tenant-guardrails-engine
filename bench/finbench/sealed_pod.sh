@@ -82,7 +82,8 @@ step_setup() {
   cat >"$W/serve.sh" <<'EOF'
 #!/bin/bash
 # usage: serve.sh <repo> <sha> <served-name>
-HF_HOME=/workspace/hf HF_HUB_OFFLINE=1 /workspace/vllm-venv/bin/vllm serve "$1" --revision "$2" --tokenizer-revision "$2" --served-model-name "$3" --dtype bfloat16 --max-model-len 16384 --enable-prefix-caching --max-logprobs 20 --enable-prompt-tokens-details --generation-config vllm --max-num-seqs 16 --gpu-memory-utilization 0.90 --host 127.0.0.1 --port 8000
+# exec: the pid the caller records is vLLM's own, so stopping it stops the server.
+HF_HOME=/workspace/hf HF_HUB_OFFLINE=1 exec /workspace/vllm-venv/bin/vllm serve "$1" --revision "$2" --tokenizer-revision "$2" --served-model-name "$3" --dtype bfloat16 --max-model-len 16384 --enable-prefix-caching --max-logprobs 20 --enable-prompt-tokens-details --generation-config vllm --max-num-seqs 16 --gpu-memory-utilization 0.90 --host 127.0.0.1 --port 8000
 EOF
   chmod +x "$W/serve.sh"
   in_repo
@@ -227,6 +228,7 @@ step_think() {
   python -m bench.finbench.sealed_think think --captured "$OUT/captured-sealed.jsonl" \
     --records "$OUT/runs/a1.jsonl" --frozen "$FROZEN" --out "$OUT/runs/think-sealed.jsonl" \
     --model $SERVED --label sealed --max-minutes "$cap" 2>&1 | tee -a "$OUT/logs/think.log" | tail -4
+  [ "${PIPESTATUS[0]}" = 0 ] || { say "think: FAILED (see $OUT/logs/think.log); run again to continue"; return 1; }
   pull "$OUT/runs/think-sealed.jsonl"
   say "think: done"
   mark think
@@ -246,6 +248,7 @@ step_six() {
   say "six: held-out in-band checks of the six sets, at most $cap min in all"
   python -m bench.finbench.sealed_think six --rows-dir "$ROWS6" --out-dir "$OUT/runs/six" \
     --frozen "$FROZEN" --model $SERVED --max-minutes "$cap" 2>&1 | tee -a "$OUT/logs/six.log" | tail -3
+  [ "${PIPESTATUS[0]}" = 0 ] || { say "six: FAILED (see $OUT/logs/six.log); run again to continue"; return 1; }
   for f in "$OUT"/runs/six/think-*.jsonl; do pull "$f"; done
   say "six: done"
   mark six

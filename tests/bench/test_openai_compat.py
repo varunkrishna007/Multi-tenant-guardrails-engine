@@ -388,3 +388,52 @@ def test_the_model_id_and_repr_name_the_model_and_nothing_secret():
     model, _ = serve(say([("yes", 1.0)]))
     assert model.model_id == "stub-model"
     assert "stub-model" in repr(model)
+
+
+# ------------------------------------------------------------------------ the floor, bad bodies
+
+
+def test_a_reply_whose_yes_and_no_mass_is_below_min_mass_has_no_answer():
+    body = completion([("I", 0.9999), ("yes", 0.00001), ("no", 0.00003)])
+    p, mass, problem = read_probability(body)
+    assert p == pytest.approx(0.25) and problem is None  # the default floor is off
+    p, mass, problem = read_probability(body, min_mass=0.5)
+    assert p is None and problem == "no_yes_no_token" and mass == pytest.approx(0.00004)
+    p, _, problem = read_probability(completion([("yes", 0.6), ("no", 0.2)]), min_mass=0.5)
+    assert p == pytest.approx(0.75) and problem is None
+
+
+def test_min_mass_makes_the_question_missing_and_is_validated():
+    model, seen = serve(say([("I", 0.9999), ("yes", 0.00001), ("no", 0.00003)]), min_mass=0.5)
+    result = asyncio.run(model.decide("x", {"a": question()}))
+    assert isinstance(result, Answered) and result.problems["a"].kind is ProblemKind.MISSING
+    assert seen[0].questions[0].problem == "no_yes_no_token"
+    for bad in (-0.1, 1.0, True, "0.5", math.nan):
+        with pytest.raises(ValueError, match="min_mass"):
+            OpenAICompatConfig(model="m", min_mass=bad)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"[]", b'"text"', b"null", b"3", b'{"choices": 3}', b'{"choices": [null]}'],
+)
+def test_a_200_body_that_is_not_a_completion_is_a_missing_answer(content):
+    model, seen = serve(lambda r: httpx.Response(200, content=content))
+    result = asyncio.run(model.decide("x", {"a": question()}))
+    assert isinstance(result, Answered) and result.problems["a"].kind is ProblemKind.MISSING
+    assert seen[0].questions[0].problem == "no_logprobs"
+
+
+@pytest.mark.parametrize("content", [b"", b"not json", b"{", b"[" * 200000, b"\xff\xfe"])
+def test_a_200_body_that_is_not_json_fails_and_never_raises(content):
+    model, seen = serve(lambda r: httpx.Response(200, content=content))
+    result = asyncio.run(model.decide("x", {"a": question()}))
+    assert isinstance(result, Failed) and result.kind is FailureKind.OTHER
+    assert seen[0].outcome == "failed:other"
+
+
+def test_a_logprob_too_large_for_a_float_is_malformed_not_an_exception():
+    entries = [{"token": "yes", "logprob": -(10**400)}]
+    assert yes_no_mass(entries) is None
+    body = {"choices": [{"logprobs": {"content": [{"top_logprobs": entries}]}}]}
+    assert read_probability(body) == (None, None, "no_logprobs")

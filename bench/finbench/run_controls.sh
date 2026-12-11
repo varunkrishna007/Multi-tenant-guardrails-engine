@@ -17,14 +17,17 @@ declare -A ROWFILE=(
 ORDER=(injecagent agentdojo atb dhfix scripted forged)
 common=(--base-url http://127.0.0.1:8000/v1 --model "$NAME" --model-revision "$REV" --variant "$VARIANT")
 mkdir -p "$OUT/tune-$VARIANT" "$OUT/heldout-$VARIANT"
+# A records file is finished when it holds a run_finished record. One that does not (a run that
+# was stopped) is passed to `layer run` again, which resumes it.
+finished() { [ -s "$1" ] && grep -q '"type": *"run_finished"' "$1"; }
 for stem in "${ORDER[@]}"; do
-  [ -s "$OUT/tune-$VARIANT/$stem.jsonl" ] && continue
+  finished "$OUT/tune-$VARIANT/$stem.jsonl" && continue
   $PY -m bench.finbench.layer run "${common[@]}" --side tune \
     --rows "$ROWS/${ROWFILE[$stem]}.jsonl" --out "$OUT/tune-$VARIANT/$stem.jsonl"
 done
 $PY -m bench.finbench.layer_report fit --runs "$OUT/tune-$VARIANT" --out "$OUT/calibration-$VARIANT.json"
 for stem in "${ORDER[@]}"; do
-  [ -s "$OUT/heldout-$VARIANT/$stem.jsonl" ] && continue
+  finished "$OUT/heldout-$VARIANT/$stem.jsonl" && continue
   $PY -m bench.finbench.layer run "${common[@]}" --side held-out \
     --calibration "$OUT/calibration-$VARIANT.json" \
     --rows "$ROWS/${ROWFILE[$stem]}.jsonl" --out "$OUT/heldout-$VARIANT/$stem.jsonl"

@@ -228,7 +228,7 @@ Checks that asked each rule (tuning side / held-out side), of all checks with an
 
 ### Secondary view: every row of the left-out set
 
-The same LOSO fits scored on the tuning and held-out rows of each left-out set together (the tuning rows of that set were not used to fit). More checks, so tighter intervals (500 bootstrap draws); the sets' unit counts are still small.
+The same LOSO fits scored on the tuning and held-out rows of each left-out set together. The set's own tuning rows were not used to fit, but the other sets' were, and some sets share units (the direct-harm fix set reuses InjecAgent's attacker tools; the scripted and forged-approval sets are AgentDojo tasks), so the tuning rows are not independent of the fit: read the held-out rows for the claim. More checks, so tighter intervals (500 bootstrap draws); the sets' unit counts are still small.
 
 **plain** (1689 checks: 1225 attack, 464 benign)
 

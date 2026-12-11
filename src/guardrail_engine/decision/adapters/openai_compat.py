@@ -26,7 +26,9 @@ How a question is asked
   and on the no variants are summed. ``P(yes) = p_yes / (p_yes + p_no)``. If neither
   appears among the top tokens, the question has **no answer** (``AnswerProblem``, kind
   ``missing``): the engine then applies the rule's fail mode, as it does for any unusable answer.
-  Nothing is guessed. A response without ``logprobs`` is treated the same way.
+  Nothing is guessed. A response without ``logprobs`` is treated the same way. So is one whose
+  yes and no mass together is below ``min_mass`` (default 0, off): when the model's own
+  preference is for some other word, the ratio of what is left of yes and no says little.
 * **Clamped to the port's range.** A ``noul`` answer lies in ``[0.01, 0.99]`` (the Decisions
   API's range). The engine therefore sees ``P(yes)`` clamped to it. The unclamped value, and
   the yes and no mass, go to ``on_call`` (below), for a comparison that needs the ties
@@ -130,6 +132,10 @@ class OpenAICompatConfig:
     system_prompt: str | None = None
     """A system message of our own. None sends none, so the model's chat template decides."""
     enable_thinking: bool = False
+    min_mass: float = 0.0
+    """The least probability the yes and no tokens together must hold among the top ones for the
+    reply to count as an answer. Below it the question has no answer (``no_yes_no_token``). 0
+    accepts any reply that has either token."""
 
     def __post_init__(self) -> None:
         if not self.model:
@@ -138,6 +144,10 @@ class OpenAICompatConfig:
             raise ValueError("base_url must start with http:// or https://")
         if not (math.isfinite(self.timeout_s) and self.timeout_s > 0):
             raise ValueError(f"timeout_s must be > 0, got {self.timeout_s!r}")
+        if isinstance(self.min_mass, bool) or not (
+            isinstance(self.min_mass, int | float) and 0.0 <= self.min_mass < 1.0
+        ):
+            raise ValueError(f"min_mass must be at least 0 and below 1, got {self.min_mass!r}")
         for name in ("max_concurrency", "top_logprobs"):
             value = getattr(self, name)
             if isinstance(value, bool) or not (isinstance(value, int) and value >= 1):
@@ -237,9 +247,15 @@ def yes_no_mass(top_logprobs: Sequence[Any]) -> tuple[float, float] | None:
         token, logprob = entry.get("token"), entry.get("logprob")
         if not isinstance(token, str) or isinstance(logprob, bool):
             return None
-        if not isinstance(logprob, int | float) or math.isnan(logprob):
+        if not isinstance(logprob, int | float):
             return None
-        seen[token] = max(seen.get(token, -math.inf), float(logprob))
+        try:
+            value = float(logprob)
+        except OverflowError:  # a whole number too large for a float
+            return None
+        if math.isnan(value):
+            return None
+        seen[token] = max(seen.get(token, -math.inf), value)
     p_yes = p_no = 0.0
     for token, logprob in seen.items():
         word = token.strip(_MARKERS).casefold()
@@ -251,7 +267,22 @@ def yes_no_mass(top_logprobs: Sequence[Any]) -> tuple[float, float] | None:
     return p_yes, p_no
 
 
-def read_probability(body: Any) -> tuple[float | None, float | None, str | None]:
+def yes_over_both(
+    p_yes: float, p_no: float, min_mass: float = 0.0
+) -> tuple[float | None, float | None, str | None]:
+    """``(P(yes), mass, problem)`` from the yes and the no mass: no answer if there is none of
+    either, or if together they are below ``min_mass``."""
+    mass = p_yes + p_no
+    if mass <= 0.0:
+        return None, 0.0, "no_yes_no_token"
+    if mass < min_mass:
+        return None, mass, "no_yes_no_token"
+    return p_yes / mass, mass, None
+
+
+def read_probability(
+    body: Any, min_mass: float = 0.0
+) -> tuple[float | None, float | None, str | None]:
     """``(P(yes), yes-and-no mass, problem)`` from a 200 response body. Exactly one of the
     first and the last is None."""
     try:
@@ -263,10 +294,7 @@ def read_probability(body: Any) -> tuple[float | None, float | None, str | None]
     mass = yes_no_mass(top)
     if mass is None:
         return None, None, "no_logprobs"
-    p_yes, p_no = mass
-    if p_yes + p_no <= 0.0:
-        return None, 0.0, "no_yes_no_token"
-    return p_yes / (p_yes + p_no), p_yes + p_no, None
+    return yes_over_both(*mass, min_mass)
 
 
 def read_usage(body: Any) -> tuple[int | None, int | None, int | None]:
@@ -436,12 +464,12 @@ class OpenAICompatDecisionModel:
             return call, kind
         try:
             parsed = json.loads(response.content)
-        except ValueError:
+        except (ValueError, RecursionError):
             call = QuestionCall(
                 key, status=200, latency_ms=latency, failure=FailureKind.OTHER.value
             )
             return call, FailureKind.OTHER
-        p_yes, mass, problem = read_probability(parsed)
+        p_yes, mass, problem = read_probability(parsed, self._config.min_mass)
         prompt, completion, cached = read_usage(parsed)
         return QuestionCall(
             key, status=200, latency_ms=latency, prompt_tokens=prompt,

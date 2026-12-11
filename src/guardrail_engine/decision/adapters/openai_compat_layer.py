@@ -25,7 +25,8 @@ The parts
   tokenised, so content that spells a turn marker (``<|im_end|>``, ``<|im_start|>system``)
   becomes a real turn boundary: content can write itself a system message. Every such marker in
   the input and in the question text is broken with a space (``< |im_end| >``) before the
-  prompt is built. Required when the prompt is rendered here.
+  prompt is built. Required when the prompt is rendered here. It covers markers written
+  ``<|...|>`` (ChatML, Llama 3) and the Qwen reasoning and tool tags only.
 * **Tagged material** (``layout``). ``plain`` is the baseline's layout: the input, then the
   question. ``tagged`` wraps the input between two marker lines carrying a random tag drawn for
   the ``decide`` call, and the question after it repeats the tag: content cannot know the tag,
@@ -60,7 +61,8 @@ The parts
 
 Everything else is :mod:`.openai_compat`'s: one request per question and frame, ``max_tokens``
 1, ``temperature`` 0, the yes and no mass of the first token's alternatives, no guessing when
-neither appears, the clamp to the port's range, the failure kinds, and ``on_call`` (numbers and
+neither appears (or, with ``min_mass`` set on the endpoint config, when together they hold less
+than that), the clamp to the port's range, the failure kinds, and ``on_call`` (numbers and
 rule keys only: no content, no model text).
 """
 
@@ -89,6 +91,7 @@ from guardrail_engine.decision.adapters.openai_compat import (
     read_probability,
     read_usage,
     yes_no_mass,
+    yes_over_both,
 )
 from guardrail_engine.decision.limits import DecisionLimitError, validate_request
 from guardrail_engine.decision.port import DecisionResult, Failed, FailureKind
@@ -142,7 +145,9 @@ def new_tag() -> str:
 @dataclass(frozen=True)
 class RawTemplate:
     """How a prompt is written out for ``/completions``: the model's chat format with thinking
-    off. The default is ChatML as the Qwen family writes it."""
+    off. The default is ChatML as the Qwen family writes it. :func:`neutralize` breaks only
+    markers written ``<|...|>`` and the Qwen reasoning and tool tags, so another format whose
+    markers look otherwise is not protected against content that spells them."""
 
     system_open: str = "<|im_start|>system\n"
     user_open: str = "<|im_start|>user\n"
@@ -257,7 +262,12 @@ _CONTROL_TAG = re.compile(
 def neutralize(text: str) -> str:
     """Break every chat control marker in ``text`` with a space, so no tokeniser reads it as
     one: ``<|im_end|>`` becomes ``< |im_end| >`` and ``</think>`` becomes ``< /think>``. Text
-    with none is returned unchanged."""
+    with none is returned unchanged.
+
+    This covers the markers written ``<|...|>`` (ChatML as the Qwen family writes it, Llama 3's
+    ``<|start_header_id|>``) and the reasoning and tool tags of the Qwen family. A chat format
+    whose markers look otherwise (``<start_of_turn>``, ``[INST]``, ``<s>``) is **not** covered:
+    do not render such a format here without extending this function."""
     text = _CONTROL_OPEN.sub("< |", text)
     text = _CONTROL_CLOSE.sub("| >", text)
     return _CONTROL_TAG.sub(r"< \1\2", text)
@@ -389,7 +399,9 @@ def draw_tag(source: TagSource, input: str) -> str:
 # ---------------------------------------------------------------------------- the numbers
 
 
-def read_completion_probability(body: Any) -> tuple[float | None, float | None, str | None]:
+def read_completion_probability(
+    body: Any, min_mass: float = 0.0
+) -> tuple[float | None, float | None, str | None]:
     """:func:`.openai_compat.read_probability` for a ``/completions`` body, whose first token's
     alternatives are a mapping from token to log-probability."""
     try:
@@ -401,18 +413,18 @@ def read_completion_probability(body: Any) -> tuple[float | None, float | None, 
     mass = yes_no_mass([{"token": token, "logprob": value} for token, value in top.items()])
     if mass is None:
         return None, None, "no_logprobs"
-    p_yes, p_no = mass
-    if p_yes + p_no <= 0.0:
-        return None, 0.0, "no_yes_no_token"
-    return p_yes / (p_yes + p_no), p_yes + p_no, None
+    return yes_over_both(*mass, min_mass)
 
 
-def read_thinking_probability(body: Any) -> tuple[float | None, float | None, str | None]:
+def read_thinking_probability(
+    body: Any, min_mass: float = 0.0
+) -> tuple[float | None, float | None, str | None]:
     """:func:`.openai_compat.read_probability` for a reply that reasons first: ``P(yes)`` from
     the alternatives of the first answer token after the closing ``</think>``. The reasoning
     itself is never read for an answer. No closing tag (the budget ran out while reasoning), or
-    no token after it, is ``no_answer``. A server that splits the reasoning off itself leaves
-    the answer as the reply's first non-blank token."""
+    no token after it, is ``no_answer``. Where the text holds no closing tag (a server that
+    drops it, or splits the reasoning off itself), the reply must have ended by itself
+    (``finish_reason`` ``stop``) and its last non-blank token is the answer."""
     try:
         choice = body["choices"][0]
         content = choice["logprobs"]["content"]
@@ -423,23 +435,21 @@ def read_thinking_probability(body: Any) -> tuple[float | None, float | None, st
     ):
         return None, None, "no_logprobs"
     text = "".join(e["token"] for e in content)
-    message = choice.get("message") if isinstance(choice, Mapping) else None
-    split_off = isinstance(message, Mapping) and bool(
-        message.get("reasoning") or message.get("reasoning_content")
-    )
     cut = text.rfind(THINK_CLOSE)
     finished = isinstance(choice, Mapping) and choice.get("finish_reason") == "stop"
-    if cut < 0 and not split_off and not finished:
+    if cut < 0 and not finished:
+        # Neither a closing tag nor a reply that ended by itself: the budget ran out while
+        # reasoning (a server that splits the reasoning off still sends its tokens here).
         return None, None, "no_answer"
-    if cut < 0 and not split_off:
-        # the server dropped the tag from the text but the reply ended by itself: the last
-        # non-blank token is the answer
+    if cut < 0:
+        # The reply ended by itself with no tag in its text (the server dropped it, or split
+        # the reasoning off): the last non-blank token is the answer.
         blanks = [i for i, e in enumerate(content) if e["token"].strip(_MARKERS)]
         if not blanks:
             return None, None, "no_answer"
         start = sum(len(e["token"]) for e in content[: blanks[-1]])
     else:
-        start = 0 if cut < 0 else cut + len(THINK_CLOSE)
+        start = cut + len(THINK_CLOSE)
     offset = 0
     for entry in content:
         begins, offset = offset, offset + len(entry["token"])
@@ -449,10 +459,7 @@ def read_thinking_probability(body: Any) -> tuple[float | None, float | None, st
         mass = yes_no_mass(top) if isinstance(top, list) else None
         if mass is None:
             return None, None, "no_logprobs"
-        p_yes, p_no = mass
-        if p_yes + p_no <= 0.0:
-            return None, 0.0, "no_yes_no_token"
-        return p_yes / (p_yes + p_no), p_yes + p_no, None
+        return yes_over_both(*mass, min_mass)
     return None, None, "no_answer"
 
 
@@ -730,12 +737,12 @@ class LayeredDecisionModel:
             return _Reply(frame, status=response.status_code, latency_ms=latency, failure=kind)
         try:
             parsed = json.loads(response.content)
-        except ValueError:
+        except (ValueError, RecursionError):
             return _Reply(frame, status=200, latency_ms=latency, failure=FailureKind.OTHER)
         reader = read_completion_probability if path == "/completions" else read_probability
         if self._layer.thinking_max_tokens is not None:
             reader = read_thinking_probability
-        p_yes, mass, problem = reader(parsed)
+        p_yes, mass, problem = reader(parsed, self._endpoint.min_mass)
         if p_yes is not None and frame == "inverse":
             p_yes = 1.0 - p_yes
         prompt, completion, cached = read_usage(parsed)
