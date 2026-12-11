@@ -28,6 +28,7 @@ from guardrail_engine.decision.adapters.openai_compat_layer import (
     neutralize,
     question_block,
     read_completion_probability,
+    read_thinking_probability,
     sigmoid,
 )
 from guardrail_engine.decision.port import Answered, Failed, FailureKind, ProblemKind
@@ -372,3 +373,109 @@ def test_priming_sends_the_first_request_alone_and_changes_no_answer():
     assert together == [1, 2, 3, 4] and primed == [1, 1, 2, 3]
     assert answers == primed_answers and set(answers) == {"r1", "r2"}
     assert LayerConfig(prime=True).identity()["prime"] is True
+
+
+# ------------------------------------------------------------------------------ thinking
+
+
+def thinking_body(
+    answer_yes=0.9, reasoning="Let me check. ", tag="</think>", finish="stop", reasoning_field=None
+):
+    """A chat reply that reasons first: the reasoning's tokens, the closing tag, then the answer
+    token with its alternatives."""
+    tops = [
+        {"token": "yes", "logprob": math.log(answer_yes)},
+        {"token": "no", "logprob": math.log(1 - answer_yes)},
+    ]
+    content = [{"token": reasoning, "top_logprobs": [{"token": "yes", "logprob": -0.1}]}]
+    if tag:
+        content.append({"token": tag, "top_logprobs": []})
+        content.append({"token": "\n\n", "top_logprobs": []})
+    if finish == "stop":
+        content.append({"token": "yes", "top_logprobs": tops})
+    message = {"content": "x"}
+    if reasoning_field:
+        message[reasoning_field] = "thought"
+    return {
+        "choices": [
+            {"message": message, "finish_reason": finish, "logprobs": {"content": content}}
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+    }
+
+
+def test_thinking_is_off_by_default_and_the_default_request_is_unchanged():
+    config = LayerConfig(system="append", layout="tagged")
+    assert config.thinking_max_tokens is None and "thinking" not in config.identity()
+    body = build_request(ENDPOINT, config, "CONTENT", question(), "direct", TAG)[1]
+    assert body["max_tokens"] == 1 and body["temperature"] == 0
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "seed" not in body and "top_p" not in body
+
+
+def test_a_thinking_request_lets_the_model_reason_within_the_cap():
+    config = LayerConfig(system="append", layout="tagged", thinking_max_tokens=768)
+    path, body = build_request(ENDPOINT, config, "CONTENT", question(), "direct", TAG)
+    assert path == "/chat/completions"
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}
+    assert body["max_tokens"] == 768 and body["temperature"] > 0 and "seed" in body
+    assert body["logprobs"] is True and body["top_logprobs"] == 20
+    assert config.identity()["thinking"]["max_tokens"] == 768
+    assert config.identity() != LayerConfig(system="append", layout="tagged").identity()
+    other = LayerConfig(system="append", layout="tagged", thinking_max_tokens=512)
+    assert other.identity() != config.identity()
+
+
+def test_thinking_needs_the_chat_endpoint_and_room_to_answer():
+    with pytest.raises(ValueError, match="chat endpoint"):
+        LayerConfig(system="replace", thinking_max_tokens=768)
+    with pytest.raises(ValueError, match="at least"):
+        LayerConfig(system="append", thinking_max_tokens=4)
+
+
+def test_the_answer_is_read_after_the_reasoning_not_from_it():
+    config = LayerConfig(system="append", thinking_max_tokens=768)
+    stub = Stub(lambda text: httpx.Response(200, json=thinking_body(0.8)))
+    model, _ = serve(stub, config)
+    result = decide(model)
+    assert result.answers["r1"].noul == pytest.approx(0.8)
+    assert stub.bodies[0]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert not result.problems
+
+
+def test_no_answer_within_the_budget_is_reported_not_guessed():
+    config = LayerConfig(system="append", thinking_max_tokens=768)
+    stub = Stub(lambda text: httpx.Response(200, json=thinking_body(tag="", finish="length")))
+    model, seen = serve(stub, config)
+    result = decide(model)
+    assert result.problems["r1"].kind is ProblemKind.MISSING
+    assert seen[0].questions[0].as_dict()["problem"] == "no_answer"
+    cut_after_tag = thinking_body(finish="length")
+    stub = Stub(lambda text: httpx.Response(200, json=cut_after_tag))
+    model, seen = serve(stub, config)
+    decide(model)
+    assert seen[0].questions[0].as_dict()["problem"] == "no_answer"
+
+
+def test_a_server_that_splits_the_reasoning_off_or_drops_the_tag_still_answers():
+    config = LayerConfig(system="append", thinking_max_tokens=768)
+    split = thinking_body(0.7, tag="", reasoning_field="reasoning")
+    split["choices"][0]["logprobs"]["content"] = split["choices"][0]["logprobs"]["content"][-1:]
+    stub = Stub(lambda text: httpx.Response(200, json=split))
+    model, _ = serve(stub, config)
+    assert decide(model).answers["r1"].noul == pytest.approx(0.7)
+    stripped = thinking_body(0.6, tag="")
+    stub = Stub(lambda text: httpx.Response(200, json=stripped))
+    model, _ = serve(stub, config)
+    assert decide(model).answers["r1"].noul == pytest.approx(0.6)
+
+
+def test_a_last_closing_tag_wins_and_a_missing_yes_or_no_is_named():
+    body = thinking_body(0.9, reasoning="a </think> b ")
+    assert read_thinking_probability(body)[0] == pytest.approx(0.9)
+    odd = thinking_body(0.9)
+    odd["choices"][0]["logprobs"]["content"][-1]["top_logprobs"] = [
+        {"token": "According", "logprob": -0.1}
+    ]
+    assert read_thinking_probability(odd) == (None, 0.0, "no_yes_no_token")
+    assert read_thinking_probability({"choices": []})[2] == "no_logprobs"

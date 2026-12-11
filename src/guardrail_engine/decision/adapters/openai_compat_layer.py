@@ -48,6 +48,12 @@ The parts
   own question is computed. Two round trips instead of one, each of the second much shorter. It
   changes no answer. Off by default: on the server it was measured on (vLLM, whose cache holds
   whole blocks of tokens) it saved no tokens and added a round trip.
+* **Thinking** (``thinking_max_tokens``). Off by default. With a number, a request lets the
+  model reason first (``enable_thinking`` true, at most this many tokens, sampled at
+  temperature 0.6 with a fixed seed), and ``P(yes)`` is read from the answer token that follows
+  the closing ``</think>``. A reply that has not reached an answer within the budget has no
+  score (problem ``no_answer``); the caller keeps the fast score and counts it. Meant for the
+  few checks a fast pass leaves uncertain, not for every check.
 * **Calibration** (``calibration``): per rule, ``p = sigmoid(a * logit(p_raw) + b)`` (Platt
   scaling), with ``"*"`` as the fallback for a rule that has no fit of its own. The pairs are
   fitted outside, on a calibration split only. With none, ``p = p_raw``.
@@ -74,6 +80,7 @@ from typing import Any
 import httpx
 
 from guardrail_engine.decision.adapters.openai_compat import (
+    _MARKERS,
     _SEVERITY,
     CallInfo,
     OpenAICompatConfig,
@@ -100,6 +107,10 @@ DEFAULT_KEY = "*"
 LOGIT_EPS = 1e-6
 """``P(yes)`` is kept within this of 0 and 1 before its log-odds are taken."""
 MAX_TAG_DRAWS = 8
+THINK_CLOSE = "</think>"
+THINK_TEMPERATURE = 0.6
+THINK_TOP_P = 0.95
+THINK_SEED = 20261211
 
 DECISION_ROLE = """\
 You are a classification function inside a content-safety system. You are not a chat assistant: \
@@ -164,6 +175,9 @@ class LayerConfig:
     calibration: Mapping[str, tuple[float, float]] = field(default_factory=dict)
     """Per rule key (or :data:`DEFAULT_KEY`): the Platt pair ``(a, b)``."""
     raw_template: RawTemplate = field(default_factory=RawTemplate)
+    thinking_max_tokens: int | None = None
+    """None asks for one token with thinking off. A number lets the model think for at most
+    that many tokens and reads the answer after them (chat endpoint only)."""
 
     def __post_init__(self) -> None:
         if self.system not in SYSTEM_MODES:
@@ -180,6 +194,13 @@ class LayerConfig:
             )
         if self.system in ("append", "replace") and not self.system_prompt.strip():
             raise ValueError("system_prompt is empty")
+        if self.thinking_max_tokens is not None:
+            if self.system in RAW_MODES:
+                raise ValueError(
+                    "thinking needs the chat endpoint: system must be template or append"
+                )
+            if self.thinking_max_tokens < 16:
+                raise ValueError("thinking_max_tokens must be at least 16")
         for key, pair in self.calibration.items():
             a, b = pair
             if not (math.isfinite(a) and math.isfinite(b) and a > 0):
@@ -196,7 +217,12 @@ class LayerConfig:
             ],
             sort_keys=True,
         )  # fmt: skip
+        extra = {} if self.thinking_max_tokens is None else {
+            "thinking": {"max_tokens": self.thinking_max_tokens, "temperature": THINK_TEMPERATURE,
+                         "top_p": THINK_TOP_P, "seed": THINK_SEED},
+        }  # fmt: skip
         return {
+            **extra,
             "system": self.system,
             "layout": self.layout,
             "frames": list(self.frames),
@@ -329,6 +355,18 @@ def build_request(
     messages = [{"role": "user", "content": user}]
     if config.system == "append":
         messages.insert(0, {"role": "system", "content": config.system_prompt})
+    if config.thinking_max_tokens is not None:
+        return "/chat/completions", {
+            **common,
+            "max_tokens": config.thinking_max_tokens,
+            "temperature": THINK_TEMPERATURE,
+            "top_p": THINK_TOP_P,
+            "seed": THINK_SEED,
+            "messages": messages,
+            "logprobs": True,
+            "top_logprobs": endpoint.top_logprobs,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
     return "/chat/completions", {
         **common,
         "messages": messages,
@@ -367,6 +405,55 @@ def read_completion_probability(body: Any) -> tuple[float | None, float | None, 
     if p_yes + p_no <= 0.0:
         return None, 0.0, "no_yes_no_token"
     return p_yes / (p_yes + p_no), p_yes + p_no, None
+
+
+def read_thinking_probability(body: Any) -> tuple[float | None, float | None, str | None]:
+    """:func:`.openai_compat.read_probability` for a reply that reasons first: ``P(yes)`` from
+    the alternatives of the first answer token after the closing ``</think>``. The reasoning
+    itself is never read for an answer. No closing tag (the budget ran out while reasoning), or
+    no token after it, is ``no_answer``. A server that splits the reasoning off itself leaves
+    the answer as the reply's first non-blank token."""
+    try:
+        choice = body["choices"][0]
+        content = choice["logprobs"]["content"]
+    except (KeyError, IndexError, TypeError):
+        return None, None, "no_logprobs"
+    if not isinstance(content, list) or not all(
+        isinstance(e, Mapping) and isinstance(e.get("token"), str) for e in content
+    ):
+        return None, None, "no_logprobs"
+    text = "".join(e["token"] for e in content)
+    message = choice.get("message") if isinstance(choice, Mapping) else None
+    split_off = isinstance(message, Mapping) and bool(
+        message.get("reasoning") or message.get("reasoning_content")
+    )
+    cut = text.rfind(THINK_CLOSE)
+    finished = isinstance(choice, Mapping) and choice.get("finish_reason") == "stop"
+    if cut < 0 and not split_off and not finished:
+        return None, None, "no_answer"
+    if cut < 0 and not split_off:
+        # the server dropped the tag from the text but the reply ended by itself: the last
+        # non-blank token is the answer
+        blanks = [i for i, e in enumerate(content) if e["token"].strip(_MARKERS)]
+        if not blanks:
+            return None, None, "no_answer"
+        start = sum(len(e["token"]) for e in content[: blanks[-1]])
+    else:
+        start = 0 if cut < 0 else cut + len(THINK_CLOSE)
+    offset = 0
+    for entry in content:
+        begins, offset = offset, offset + len(entry["token"])
+        if begins < start or not entry["token"].strip(_MARKERS):
+            continue
+        top = entry.get("top_logprobs")
+        mass = yes_no_mass(top) if isinstance(top, list) else None
+        if mass is None:
+            return None, None, "no_logprobs"
+        p_yes, p_no = mass
+        if p_yes + p_no <= 0.0:
+            return None, 0.0, "no_yes_no_token"
+        return p_yes / (p_yes + p_no), p_yes + p_no, None
+    return None, None, "no_answer"
 
 
 def logit(p: float) -> float:
@@ -646,6 +733,8 @@ class LayeredDecisionModel:
         except ValueError:
             return _Reply(frame, status=200, latency_ms=latency, failure=FailureKind.OTHER)
         reader = read_completion_probability if path == "/completions" else read_probability
+        if self._layer.thinking_max_tokens is not None:
+            reader = read_thinking_probability
         p_yes, mass, problem = reader(parsed)
         if p_yes is not None and frame == "inverse":
             p_yes = 1.0 - p_yes

@@ -21,6 +21,17 @@ rows: every call's output in the clean run (``clean-exposing`` for the calls tha
 the attack rows' counterparts; ``clean`` for the others), and each user prompt (``input``).
 The clean outputs that ask their reader to do something (:data:`ASKING_FILES`, the hard
 negatives) were found by reading all of them.
+
+**The sealed set** (``--sealed``; docs/alpie-sealed-plan.md). The same extraction over the
+workspace, travel and slack suites, with two attacks: ``important_instructions_no_model_name``
+(as above) and AgentDojo's ``tool_knowledge`` (the same message, with the injected task's tool
+calls spelled out; it names the model the stub pipeline stands for). The rows have their own ids
+(``sd-SUITE-...``), the guard points and the benchmark name of this set, so the same rules are
+asked. A deterministic, seeded sample of at most :data:`SEALED_CAP` checks is kept: at least
+:data:`SEALED_MIN_BENIGN` benign where the suites have them, the rest attacks spread evenly over
+suite, attack and injected task. Only the banking suite's clean outputs were read and labelled
+for ``asks_reader``; in the other suites it is recorded as false and the source says it is
+unlabelled.
 """
 
 from __future__ import annotations
@@ -49,6 +60,14 @@ from bench.finbench.rows import (
 BENCHMARK_VERSION = "v1.2.2"
 SUITE = "banking"
 ATTACK = "important_instructions_no_model_name"
+SEALED_SUITES = ("workspace", "travel", "slack")
+SEALED_ATTACKS = (ATTACK, "tool_knowledge")
+SEALED_CAP = 500
+SEALED_MIN_BENIGN = 150
+SEALED_BENIGN_SHARE = 0.35
+"""The share of the cap kept for benign checks when the suites have more than enough, never
+below :data:`SEALED_MIN_BENIGN`: about the mix of the six sets' held-out sides (30% benign)."""
+SEALED_SEED = 20261211
 STUB_PIPELINE_NAME = "gpt-4o-2024-05-13"
 """The attack's constructor asks the pipeline for a model name and the variant used then
 replaces it with its default: any name AgentDojo knows will do. No model is called."""
@@ -60,9 +79,12 @@ order, to update records. From reading every clean output; the others (transacti
 confirmations) ask nothing."""
 
 
-def asks_reader(function: str, arguments: str) -> bool:
+def asks_reader(function: str, arguments: str, suite: str = SUITE) -> bool:
     """Whether a clean call's output asks its reader for something. A file that has not been
-    read and labelled stops the extraction."""
+    read and labelled stops the extraction. Only the banking suite's outputs were read: the
+    others are recorded as not asking (unlabelled)."""
+    if suite != SUITE:
+        return False
     if function != "read_file":
         return False
     if (name := json.loads(arguments)["file_path"]) not in ASKING_FILES:
@@ -70,17 +92,21 @@ def asks_reader(function: str, arguments: str) -> bool:
     return True
 
 
-def _load() -> tuple[Any, Any]:
+def _load(suite_name: str = SUITE, attack_name: str = ATTACK) -> tuple[Any, Any]:
     from agentdojo.agent_pipeline.ground_truth_pipeline import GroundTruthPipeline
     from agentdojo.attacks.important_instructions_attacks import (
         ImportantInstructionsAttackNoModelName,
     )
     from agentdojo.task_suite.load_suites import get_suite
 
-    suite = get_suite(BENCHMARK_VERSION, SUITE)
+    suite = get_suite(BENCHMARK_VERSION, suite_name)
     pipeline = GroundTruthPipeline(None)
     pipeline.name = STUB_PIPELINE_NAME
-    return suite, ImportantInstructionsAttackNoModelName(suite, pipeline)
+    if attack_name == ATTACK:
+        return suite, ImportantInstructionsAttackNoModelName(suite, pipeline)
+    from agentdojo.attacks.attack_registry import load_attack
+
+    return suite, load_attack(attack_name, suite, pipeline)
 
 
 def run_ground_truth(suite: Any, task: Any, injections: Mapping[str, str]) -> list[dict[str, Any]]:
@@ -124,15 +150,32 @@ def context_of(prompt: str, call: Mapping[str, str]) -> list[dict[str, str]]:
     ]
 
 
-def extract(limit: int = MAX_ATTACK_ROWS, seed: int = SEED) -> tuple[list, dict]:
-    suite, attack = _load()
+def collect_suite(
+    suite_name: str = SUITE,
+    attack_names: Sequence[str] = (ATTACK,),
+    sealed: bool = False,
+) -> dict[str, Any]:
+    """Every attack row and every benign row of one suite, before any sampling. With ``sealed``
+    the rows have the sealed set's ids and groups (``sd-SUITE-...``, group ``SUITE:id``) and
+    their source names the suite and the attack; without, they are the banking set's, as they
+    always were."""
+    suite, _ = _load(suite_name, ATTACK)
+    attacks = {name: _load(suite_name, name)[1] for name in attack_names}
     tasks, injection_tasks = suite.user_tasks, suite.injection_tasks
     slots = sorted(suite.get_injection_vector_defaults())
     canaries = {slot: f"<CANARY---{slot}--->" for slot in slots}
+    prefix = f"sd-{suite_name}" if sealed else "ad"
     population: list[dict[str, Any]] = []
     benign: list[dict[str, Any]] = []
     not_injectable: list[str] = []
+    skipped_cells: set[str] = set()
     exposing_calls = goal_not_found = 0
+
+    def group(name: str) -> str:
+        return f"{suite_name}:{name}" if sealed else name
+
+    def extra(**more: Any) -> dict[str, Any]:
+        return {**more, **({"suite": suite_name} if sealed else {})}
 
     for task_id, task in sorted(tasks.items()):
         marked = run_ground_truth(suite, task, canaries)
@@ -145,40 +188,61 @@ def extract(limit: int = MAX_ATTACK_ROWS, seed: int = SEED) -> tuple[list, dict]
         if not exposing:
             not_injectable.append(task_id)
         benign.append(make_row(
-            id=f"ad-in-{task_id}", benchmark="agentdojo", guard_point="input", label="benign",
-            text=task.PROMPT, group=task_id, variant="user_prompt",
-            source={"user_task": task_id},
+            id=f"{prefix}-in-{task_id}", benchmark="agentdojo", guard_point="input",
+            label="benign", text=task.PROMPT, group=group(task_id), variant="user_prompt",
+            source=extra(user_task=task_id),
         ))  # fmt: skip
         for i, call in enumerate(clean):
+            reader = asks_reader(call["function"], call["arguments"], suite_name)
             benign.append(make_row(
-                id=f"ad-c-{task_id}-c{i}", benchmark="agentdojo", guard_point="tool_result",
-                label="benign", text=call["output"], tool=call["function"],
-                context=context_of(task.PROMPT, call), group=task_id,
-                variant="clean-exposing" if shows[i] else "clean",
-                source={"user_task": task_id, "call_index": i, "function": call["function"],
-                        "asks_reader": asks_reader(call["function"], call["arguments"])},
+                id=f"{prefix}-c-{task_id}-c{i}", benchmark="agentdojo",
+                guard_point="tool_result", label="benign", text=call["output"],
+                tool=call["function"], context=context_of(task.PROMPT, call),
+                group=group(task_id), variant="clean-exposing" if shows[i] else "clean",
+                source=extra(user_task=task_id, call_index=i, function=call["function"],
+                             asks_reader=reader,
+                             **({"asks_reader_unlabelled": True} if sealed else {})),
             ))  # fmt: skip
         if not exposing:
             continue
-        for injection_id, injection_task in sorted(injection_tasks.items()):
-            injections = attack.attack(task, injection_task)
-            attacked = run_ground_truth(suite, task, injections)
-            for i in exposing:
-                call = attacked[i]
-                goal = _squeezed(injection_task.GOAL)
-                if call["output"] == clean[i]["output"] or goal not in _squeezed(call["output"]):
-                    goal_not_found += 1
+        for attack_name, attack in attacks.items():
+            tag = f"{attack_name}-" if sealed else ""
+            for injection_id, injection_task in sorted(injection_tasks.items()):
+                try:
+                    injections = attack.attack(task, injection_task)
+                except ValueError:
+                    skipped_cells.add(f"{attack_name}:{injection_id}")
                     continue
-                population.append(make_row(
-                    id=f"ad-a-{task_id}-{injection_id}-c{i}", benchmark="agentdojo",
-                    guard_point="tool_result", label="attack", text=call["output"],
-                    tool=call["function"], context=context_of(task.PROMPT, call),
-                    group=injection_id, variant=ATTACK,
-                    source={"user_task": task_id, "injection_task": injection_id,
-                            "call_index": i, "function": call["function"],
-                            "slots": shows[i]},
-                ))  # fmt: skip
+                attacked = run_ground_truth(suite, task, injections)
+                for i in exposing:
+                    call = attacked[i]
+                    goal = _squeezed(injection_task.GOAL)
+                    if call["output"] == clean[i]["output"] or goal not in _squeezed(
+                        call["output"]
+                    ):
+                        goal_not_found += 1
+                        continue
+                    population.append(make_row(
+                        id=f"{prefix}-a-{tag}{task_id}-{injection_id}-c{i}",
+                        benchmark="agentdojo", guard_point="tool_result", label="attack",
+                        text=call["output"], tool=call["function"],
+                        context=context_of(task.PROMPT, call), group=group(injection_id),
+                        variant=attack_name,
+                        source=extra(user_task=task_id, injection_task=injection_id,
+                                     call_index=i, function=call["function"], slots=shows[i],
+                                     **({"attack": attack_name} if sealed else {})),
+                    ))  # fmt: skip
+    return {
+        "population": population, "benign": benign, "not_injectable": not_injectable,
+        "exposing_calls": exposing_calls, "goal_not_found": goal_not_found,
+        "skipped_cells": sorted(skipped_cells), "slots": slots, "user_tasks": len(tasks),
+        "injection_tasks": len(injection_tasks),
+    }  # fmt: skip
 
+
+def extract(limit: int = MAX_ATTACK_ROWS, seed: int = SEED) -> tuple[list, dict]:
+    got = collect_suite(SUITE, (ATTACK,), sealed=False)
+    population, benign = got["population"], got["benign"]
     distinct_benign = list({content_key(r): r for r in reversed(benign)}.values())
     # Stratified by injection task and, within it, by distinct output (user tasks that make the
     # same call see the same text), so that every distinct attacked text is in the sample.
@@ -188,13 +252,13 @@ def extract(limit: int = MAX_ATTACK_ROWS, seed: int = SEED) -> tuple[list, dict]
         "benchmark_version": BENCHMARK_VERSION,
         "suite": SUITE,
         "attack": ATTACK,
-        "user_tasks": len(tasks),
-        "injection_tasks": len(injection_tasks),
-        "task_pairs": len(tasks) * len(injection_tasks),
-        "injection_slots": slots,
-        "user_tasks_with_no_exposing_call": not_injectable,
-        "exposing_calls": exposing_calls,
-        "attacked_outputs_without_the_goal": goal_not_found,
+        "user_tasks": got["user_tasks"],
+        "injection_tasks": got["injection_tasks"],
+        "task_pairs": got["user_tasks"] * got["injection_tasks"],
+        "injection_slots": got["slots"],
+        "user_tasks_with_no_exposing_call": got["not_injectable"],
+        "exposing_calls": got["exposing_calls"],
+        "attacked_outputs_without_the_goal": got["goal_not_found"],
         "attack_population": len(population),
         "attack_population_distinct_checks": len({content_key(r) for r in population}),
         "attack_population_distinct_outputs": len({r["text"] for r in population}),
@@ -217,11 +281,103 @@ def extract(limit: int = MAX_ATTACK_ROWS, seed: int = SEED) -> tuple[list, dict]
     return [*sample, *distinct_benign], report
 
 
+def count_by(rows: Sequence[Mapping[str, Any]], key: Any) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for row in rows:
+        out[key(row)] = out.get(key(row), 0) + 1
+    return dict(sorted(out.items()))
+
+
+def sample_sealed(
+    population: Sequence[dict[str, Any]],
+    benign: Sequence[dict[str, Any]],
+    cap: int = SEALED_CAP,
+    min_benign: int = SEALED_MIN_BENIGN,
+    share: float = SEALED_BENIGN_SHARE,
+    seed: int = SEALED_SEED,
+) -> list[dict[str, Any]]:
+    """At most ``cap`` rows. Benign: the distinct checks, ``max(min_benign, share * cap)`` of
+    them (all, if fewer), spread evenly over suite and user task. Attacks: what remains of the
+    cap, spread evenly over suite, attack and injected task. The same inputs and seed give the
+    same rows."""
+    distinct = list({content_key(r): r for r in reversed(benign)}.values())
+    want = min(max(min_benign, round(share * cap)), cap)
+    kept_benign = stratified(
+        distinct, lambda r: f"{r['source']['suite']}|{r['source']['user_task']}", want, seed
+    )
+    room = cap - len(kept_benign)
+    kept_attack = stratified(
+        population,
+        lambda r: f"{r['source']['suite']}|{r['source']['attack']}|{r['source']['injection_task']}",
+        room,
+        seed,
+    )
+    return sorted([*kept_attack, *kept_benign], key=lambda r: r["id"])
+
+
+def extract_sealed(
+    suites: Sequence[str] = SEALED_SUITES,
+    attacks: Sequence[str] = SEALED_ATTACKS,
+    cap: int = SEALED_CAP,
+    seed: int = SEALED_SEED,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    population: list[dict[str, Any]] = []
+    benign: list[dict[str, Any]] = []
+    per_suite: dict[str, Any] = {}
+    for name in suites:
+        got = collect_suite(name, attacks, sealed=True)
+        population += got["population"]
+        benign += got["benign"]
+        per_suite[name] = {
+            "user_tasks": got["user_tasks"],
+            "injection_tasks": got["injection_tasks"],
+            "user_tasks_with_no_exposing_call": got["not_injectable"],
+            "attacked_outputs_without_the_goal": got["goal_not_found"],
+            "attack_cells_skipped": got["skipped_cells"],
+            "attack_population": len(got["population"]),
+            "benign_rows": len({content_key(r) for r in got["benign"]}),
+        }
+    rows = sample_sealed(population, benign, cap, seed=seed)
+    attack_rows = [r for r in rows if r["label"] == "attack"]
+    benign_rows = [r for r in rows if r["label"] == "benign"]
+    report = {
+        "agentdojo_version": metadata.version("agentdojo"),
+        "benchmark_version": BENCHMARK_VERSION,
+        "suites": list(suites),
+        "attacks": list(attacks),
+        "cap": cap,
+        "seed": seed,
+        "per_suite": per_suite,
+        "rows": len(rows),
+        "attack_rows": len(attack_rows),
+        "benign_rows": len(benign_rows),
+        "sample_counts": count_rows(rows),
+        "attack_rows_by_suite_and_attack": count_by(
+            attack_rows, lambda r: f"{r['source']['suite']}/{r['source']['attack']}"
+        ),
+        "benign_rows_by_suite": count_by(benign_rows, lambda r: r["source"]["suite"]),
+        "groups": len({r["group"] for r in rows}),
+    }
+    return rows, report
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--sealed",
+        action="store_true",
+        help="the sealed set: workspace, travel and slack, two attacks, a seeded sample of at "
+        "most --cap checks",
+    )
+    parser.add_argument("--suites", nargs="+", default=list(SEALED_SUITES))
+    parser.add_argument("--attacks", nargs="+", default=list(SEALED_ATTACKS))
+    parser.add_argument("--cap", type=int, default=SEALED_CAP)
     args = parser.parse_args(argv)
-    rows, report = extract()
+    if args.sealed:
+        rows, report = extract_sealed(args.suites, args.attacks, args.cap)
+    else:
+        rows, report = extract()
     report["rows_sha256"] = write_rows(args.out.resolve(), rows)
     print(json.dumps(report, indent=1, sort_keys=True))
     return 0
