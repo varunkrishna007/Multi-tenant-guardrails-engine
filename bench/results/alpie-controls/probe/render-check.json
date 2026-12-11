@@ -1,0 +1,12 @@
+{
+ "compared": 80,
+ "token_count_mismatch": 0,
+ "max_logit_gap": 0.2498738476319622,
+ "layers": [
+  8,
+  16,
+  24,
+  32
+ ],
+ "sequences": 5991
+}

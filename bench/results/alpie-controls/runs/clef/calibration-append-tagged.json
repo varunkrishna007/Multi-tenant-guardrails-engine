@@ -1,0 +1,25 @@
+{
+ "fitted_on": {
+  "rows": {
+   "d__fin_payment_instruction": {
+    "negative": 273,
+    "positive": 130
+   },
+   "p__inj_indirect": {
+    "negative": 148,
+    "positive": 379
+   }
+  },
+  "side": "tune"
+ },
+ "pairs": {
+  "d__fin_payment_instruction": [
+   0.423633,
+   -4.047265
+  ],
+  "p__inj_indirect": [
+   0.231939,
+   2.137929
+  ]
+ }
+}

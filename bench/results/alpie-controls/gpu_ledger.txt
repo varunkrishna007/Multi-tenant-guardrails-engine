@@ -1,0 +1,13 @@
+GPU machine: one A100 80GB, US$2.10 an hour. Clock times are the machine's (UTC), 11 December 2026.
+Work began at 01:11. The models were fetched in the background in the first two minutes.
+
+01:13:56  01:27:15  13.3 min  Qwen3.5-9B served by vLLM, then the layer on the tuning side, the calibration, the held-out side (about 8 min of requests)
+01:27:16  01:32:39   5.4 min  Clef-Flash served as published: it answers only its own request format, not chat completions
+01:32:39  01:35:42   3.0 min  second start, with an architecture override: the override was ignored, still no chat endpoint
+01:35:42  01:42:56   7.2 min  Clef-Flash's language model alone (joint head files left out of a symlinked copy), the layer, same three steps
+01:43:00  01:44:56   2.0 min  Alpie served at a third of the GPU: 80 requests to compare the token count and probability with the transformers rendering
+01:46:30  02:06:49  20.3 min  transformers: Alpie, last-position states at four depths for 5,991 rule questions (a first start failed on the hub-kernel lookup, 1.5 min)
+02:06:49  02:17:00  10.2 min  probe fits on the CPU (three runs: the second added a length-only baseline, the third a per-set one); the GPU idle but the machine billed
+
+Machine time, first connection to the last GPU job: 01:11 to 02:17, 66 minutes. Time with a model on the GPU: 52 minutes.
+Machine time to 02:20, when the last file was fetched: 69 minutes (about US$2.4). Nothing is running on the GPU.
