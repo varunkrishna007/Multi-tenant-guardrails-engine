@@ -53,6 +53,13 @@ is **for the local simulation, not a deployment**:
   In fake mode a settings file that names `projects.dedicated` is refused, because building those
   projects would read the environment variables their `key_env` names: nothing reads a key variable
   without live mode.
+* **`--model openai-compat` runs a model you serve yourself** (vLLM, say) instead of the fake or
+  Gemini: `--model-base-url` and `--served-model` are required; `--decision-layer`,
+  `--calibration-file`, `--min-mass`, `--model-timeout-s` and `--model-max-concurrency` are
+  optional, and all are refused with any other `--model`. It needs no approval and never reads
+  `GEMINI_API_KEY`. The URL must be `https://` or `http://` to a loopback host, and a settings file
+  that names `projects.dedicated` is refused as with the fake. See
+  [alpie-quickstart.md](alpie-quickstart.md).
 * **Live mode needs the user's written approval, and the environment variable is not it.**
   `--model live` builds the real adapter from `GEMINI_API_KEY`. The runner refuses unless
   `GUARDRAILS_LIVE_SERVICE` is set, but that variable is only a flag that you mean it: a value any

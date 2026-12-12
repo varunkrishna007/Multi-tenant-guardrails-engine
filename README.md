@@ -2,6 +2,8 @@
 
 **Multi-tenant guardrails for AI agents.** Mute checks what an agent reads, plans, calls and says, against plain-language yes/no rules, and allows, escalates to a person, or blocks. It runs on Gemini Decision 1, and each tenant gets the platform floor, optional domain packs (insurance, energy, finance, healthcare, responsible AI) and its own rules.
 
+Mute can also run on an open model you serve yourself: see the [Alpie quickstart](docs/alpie-quickstart.md). It has been tested on benchmarks only.
+
 The Python package is `guardrail_engine`, the project's original code name. The spec is
 [the design doc](Multi-Tenant%20Guardrail%20Engine%20on%20Gemini%20Decision%201%20—%20Design.md).
 
